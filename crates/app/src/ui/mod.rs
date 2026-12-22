@@ -212,6 +212,7 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([940.0, 620.0])
         .with_icon(Arc::new(icon));
+    let start_minimized = config.start_minimized;
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -222,7 +223,13 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
     eframe::run_native(
         "cliprs",
         native_options,
-        Box::new(move |cc| Ok(Box::new(CliprsApp::new(cc, config, config_path)))),
+        Box::new(move |cc| {
+            let mut app = CliprsApp::new(cc, config, config_path);
+            if start_minimized {
+                app.pending_start_minimized = true;
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|err| ClipError::Config(format!("failed to launch native cliprs GUI: {err}")))
 }
@@ -264,6 +271,7 @@ pub struct CliprsApp {
     #[cfg(target_os = "macos")]
     screen_access_missing: bool,
     capture_retry_in_progress: bool,
+    pending_start_minimized: bool,
     force_quit: Arc<AtomicBool>,
     cleaned_up: bool,
 }
@@ -461,6 +469,7 @@ impl CliprsApp {
             #[cfg(target_os = "macos")]
             screen_access_missing: !cliprs_capture::has_screen_recording_permission(),
             capture_retry_in_progress: false,
+            pending_start_minimized: false,
             force_quit,
             cleaned_up: false,
         }
@@ -698,6 +707,7 @@ impl CliprsApp {
                 self.show_toast(ToastKind::Error, "This copy still lacks access. Enable it in Screen Recording, then quit and reopen it.");
                 return;
             }
+            self.settings.refresh_hardware();
             if self
                 .last_pipeline_stats
                 .as_ref()
@@ -1583,6 +1593,11 @@ impl CliprsApp {
             self.editor.stop_playback();
         }
 
+        if self.pending_start_minimized {
+            self.pending_start_minimized = false;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+
         // 4. Poll Library scanner/thumbnails & Editor decoder/exports.
         self.library.poll_background(ctx);
         let editor_events = self.editor.poll_background(ctx);
@@ -1592,7 +1607,18 @@ impl CliprsApp {
         if force_tray_refresh || self.last_tray_refresh.elapsed() >= Duration::from_secs(1) {
             #[cfg(target_os = "macos")]
             if self.screen_access_missing || force_tray_refresh {
+                let was_missing = self.screen_access_missing;
                 self.screen_access_missing = !cliprs_capture::has_screen_recording_permission();
+                if was_missing && !self.screen_access_missing {
+                    self.settings.refresh_hardware();
+                    if self
+                        .last_pipeline_stats
+                        .as_ref()
+                        .is_some_and(|s| s.capture_fallback_reason.is_some())
+                    {
+                        self.trigger_retry_capture();
+                    }
+                }
             }
             if let Some(ref mut tray) = self.tray {
                 let save_hotkey = resolve_save_hotkey_display(&self.shared_hotkeys, &self.config);
@@ -1787,13 +1813,23 @@ impl CliprsApp {
                 "Choose screen or window"
             };
             let hint = if pending {
-                "Choose a source in the system dialog."
+                "Choose a source in the system dialog.".to_string()
             } else if active {
                 "Sharing continues when you switch apps. Audio uses your configured tracks."
-            } else if stats.is_some_and(|s| s.last_error.is_some()) {
-                "Sharing ended. If window sharing is unavailable, select Clip everything."
+                    .to_string()
+            } else if let Some(err) = stats.and_then(|s| s.last_error.as_deref()) {
+                let short: String = err
+                    .lines()
+                    .next()
+                    .unwrap_or(err)
+                    .chars()
+                    .take(120)
+                    .collect();
+                format!(
+                    "Sharing ended ({short}). If window sharing is unavailable, select Clip everything."
+                )
             } else {
-                "Wayland requires manual selection. Sharing continues until stopped."
+                "Wayland requires manual selection. Sharing continues until stopped.".to_string()
             };
             ui.horizontal(|ui| {
                 if secondary_button(ui, Some(Icon::Monitor), label).clicked() {

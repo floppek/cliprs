@@ -50,13 +50,17 @@ def stream(bus, session, node, properties, width, height, fps):
         None, Gio.DBusCallFlags.NONE, 10000, None, None)
     fd = descriptors.get(reply.unpack()[0])
     if not width:
-        width, height = properties.get("size", (1920, 1080))
+        raw_size = properties.get("size", (1920, 1080))
+        if isinstance(raw_size, (tuple, list)) and len(raw_size) == 2 and raw_size[0] >= 2 and raw_size[1] >= 2:
+            width, height = int(raw_size[0]), int(raw_size[1])
+        else:
+            width, height = 1920, 1080
     width, height = width & ~1, height & ~1
     if not (2 <= width <= 16384 and 2 <= height <= 16384 and width * height <= 67108864):
         raise ValueError("Unsupported stream size")
     pipeline = Gst.parse_launch(
         f"pipewiresrc name=source fd={fd} do-timestamp=true ! "
-        "queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale ! "
+        "queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale add-borders=true ! "
         f"videorate ! video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 ! "
         "fdsink fd=1 sync=false")
     source = pipeline.get_by_name("source")
@@ -68,7 +72,13 @@ def stream(bus, session, node, properties, width, height, fps):
     loop = GLib.MainLoop()
     events = pipeline.get_bus()
     events.add_signal_watch()
-    events.connect("message::error", lambda *_: loop.quit())
+    def on_error(_bus, msg):
+        err, debug = msg.parse_error()
+        sys.stderr.write(f"GStreamer error: {err.message} ({debug})\n")
+        sys.stderr.flush()
+        loop.quit()
+
+    events.connect("message::error", on_error)
     events.connect("message::eos", lambda *_: loop.quit())
     bus.signal_subscribe(BUS, "org.freedesktop.portal.Session", "Closed", session,
                          None, Gio.DBusSignalFlags.NONE, lambda *_: loop.quit())
@@ -95,7 +105,9 @@ def main(window_only, cursor, width, height, fps):
     if cursor and props.get("AvailableCursorModes", 0) & 2:
         options["cursor_mode"] = V("u", 2)
     request(bus, "SelectSources", "(oa{sv})", (session,), options)
-    streams = request(bus, "Start", "(osa{sv})", (session, ""), {})["streams"]
+    streams = request(bus, "Start", "(osa{sv})", (session, ""), {}).get("streams", [])
+    if not streams:
+        raise RuntimeError("No video stream returned by portal")
     (node, properties), = streams
     if window_only and properties.get("source_type", 2) != 2:
         raise RuntimeError("Expected a window")

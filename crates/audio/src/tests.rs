@@ -1511,3 +1511,189 @@ fn macos_real_mode_multitrack_engine_never_records_synthetic_sine_hum() {
         "Track 3 on macOS must be silent (no 660 Hz synthetic tone), got RMS {t3_rms}"
     );
 }
+
+#[test]
+fn best_effort_tracks_isolate_single_track_failure_and_error_when_all_fail() {
+    use crate::AudioTrackSpec;
+
+    struct FailingCaptureBackend {
+        kind: AudioTrackKind,
+    }
+
+    impl AudioCaptureBackend for FailingCaptureBackend {
+        fn name(&self) -> &str {
+            "failing-test-capture"
+        }
+        fn track_id(&self) -> u8 {
+            self.kind.default_track_id()
+        }
+        fn track_kind(&self) -> AudioTrackKind {
+            self.kind
+        }
+        fn start(
+            &mut self,
+            _sr: u32,
+            _ch: u16,
+            _s: &AudioTrackSettings,
+        ) -> cliprs_common::Result<()> {
+            Err(cliprs_common::ClipError::Audio(
+                "simulated missing microphone".to_string(),
+            ))
+        }
+        fn next_frame(
+            &mut self,
+            _timeout: Duration,
+        ) -> cliprs_common::Result<Option<AudioPcmFrame>> {
+            Ok(None)
+        }
+        fn is_running(&self) -> bool {
+            false
+        }
+        fn stop(&mut self) -> cliprs_common::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cfg = AudioConfig {
+        codec: AudioCodec::Pcm,
+        ..AudioConfig::default()
+    };
+    let clock = SharedMediaClock::now();
+
+    // One healthy GameSystem track + one failing Microphone track -> GameSystem stays alive!
+    let healthy_spec = AudioTrackSpec {
+        capture: Box::new(SyntheticAudioCaptureBackend::new(
+            AudioTrackKind::GameSystem,
+            clock.clone(),
+        )),
+        encoder: create_initialized_audio_encoder(
+            AudioCodec::Pcm,
+            1,
+            AudioTrackKind::GameSystem,
+            cfg.sample_rate,
+            cfg.channels,
+            cfg.bitrate_kbps,
+        )
+        .expect("pcm encoder"),
+        settings: AudioTrackSettings::default(),
+    };
+    let failing_spec = AudioTrackSpec {
+        capture: Box::new(FailingCaptureBackend {
+            kind: AudioTrackKind::Microphone,
+        }),
+        encoder: create_initialized_audio_encoder(
+            AudioCodec::Pcm,
+            2,
+            AudioTrackKind::Microphone,
+            cfg.sample_rate,
+            cfg.channels,
+            cfg.bitrate_kbps,
+        )
+        .expect("pcm encoder"),
+        settings: AudioTrackSettings::default(),
+    };
+
+    let mut engine = MultiTrackAudioEngine::start_with_tracks_with_policy(
+        &cfg,
+        clock.clone(),
+        vec![healthy_spec, failing_spec],
+        64,
+        None,
+        true,
+    )
+    .expect("best_effort should keep healthy GameSystem track running");
+    let rx = engine.receiver().expect("receiver");
+    let pkt = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("healthy track should emit packets");
+    assert_eq!(pkt.track_id, 1);
+    engine.stop().expect("stop engine");
+
+    // If ALL requested tracks fail, start_with_tracks_with_policy still returns Err.
+    let only_failing = AudioTrackSpec {
+        capture: Box::new(FailingCaptureBackend {
+            kind: AudioTrackKind::Microphone,
+        }),
+        encoder: create_initialized_audio_encoder(
+            AudioCodec::Pcm,
+            2,
+            AudioTrackKind::Microphone,
+            cfg.sample_rate,
+            cfg.channels,
+            cfg.bitrate_kbps,
+        )
+        .expect("pcm encoder"),
+        settings: AudioTrackSettings::default(),
+    };
+    let res = MultiTrackAudioEngine::start_with_tracks_with_policy(
+        &cfg,
+        clock,
+        vec![only_failing],
+        64,
+        None,
+        true,
+    );
+    assert!(
+        res.is_err(),
+        "must return Err when every requested track fails"
+    );
+}
+
+#[test]
+fn pulse_device_resolver_and_pactl_parser_work_cleanly() {
+    use crate::devices::{parse_pactl_devices, resolve_pulse_device};
+
+    assert_eq!(
+        resolve_pulse_device(AudioTrackKind::GameSystem, None),
+        "@DEFAULT_MONITOR@"
+    );
+    assert_eq!(
+        resolve_pulse_device(AudioTrackKind::GameSystem, Some("default-render")),
+        "@DEFAULT_MONITOR@"
+    );
+    assert_eq!(
+        resolve_pulse_device(AudioTrackKind::GameSystem, Some("alsa_output.pci.stereo")),
+        "alsa_output.pci.stereo.monitor"
+    );
+    assert_eq!(
+        resolve_pulse_device(
+            AudioTrackKind::GameSystem,
+            Some("alsa_output.pci.stereo.monitor")
+        ),
+        "alsa_output.pci.stereo.monitor"
+    );
+    assert_eq!(
+        resolve_pulse_device(AudioTrackKind::Microphone, Some("default-capture")),
+        "@DEFAULT_SOURCE@"
+    );
+    assert_eq!(
+        resolve_pulse_device(AudioTrackKind::Microphone, Some("alsa_input.usb_mic")),
+        "alsa_input.usb_mic"
+    );
+
+    let sinks = "\
+42\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tRUNNING
+43\talsa_output.usb-headset.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tIDLE
+";
+    let sources = "\
+42\talsa_output.pci-0000_00_1f.3.analog-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tRUNNING
+43\talsa_output.usb-headset.analog-stereo.monitor\tPipeWire\ts16le 2ch 48000Hz\tIDLE
+44\talsa_input.usb-mic.mono-fallback\tPipeWire\ts16le 1ch 48000Hz\tIDLE
+";
+    let parsed = parse_pactl_devices(
+        sinks,
+        sources,
+        Some("alsa_output.usb-headset.analog-stereo\n"),
+        Some("alsa_input.usb-mic.mono-fallback\n"),
+    );
+    assert_eq!(parsed.render_devices.len(), 2);
+    assert_eq!(
+        parsed.default_render().map(|d| d.id.as_str()),
+        Some("alsa_output.usb-headset.analog-stereo")
+    );
+    assert_eq!(parsed.capture_devices.len(), 1);
+    assert_eq!(
+        parsed.default_capture().map(|d| d.id.as_str()),
+        Some("alsa_input.usb-mic.mono-fallback")
+    );
+}

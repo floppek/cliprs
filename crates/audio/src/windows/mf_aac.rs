@@ -44,6 +44,14 @@ use super::{hns_to_us, us_to_hns, MfSessionGuard, MtaUsageGuard};
 /// (`96`, `128`, `160`, and `192` kbps).
 const MF_AAC_SUPPORTED_BYTES_PER_SEC: [u32; 4] = [12_000, 16_000, 20_000, 24_000];
 
+/// Forward timestamp gap threshold (80 ms) above which silent intervals (e.g. WASAPI loopback
+/// pausing during silent loading screens) are bridged with digital zero samples so AAC PTS
+/// stays locked to video.
+const AUDIO_GAP_PAD_THRESHOLD_US: i64 = 80_000;
+
+/// Maximum silence bridge duration inserted for a single timestamp jump (5 seconds).
+const MAX_GAP_PAD_US: i64 = 5_000_000;
+
 struct ActivateGuard(Option<IMFActivate>);
 
 impl ActivateGuard {
@@ -276,8 +284,24 @@ impl AudioEncoder for MfAacEncoder {
             return Ok(Vec::new());
         }
 
-        if rt.first_pts_us.is_none() {
-            rt.first_pts_us = Some(frame.pts_us);
+        let base_pts_us = *rt.first_pts_us.get_or_insert(frame.pts_us);
+        let ch = usize::from(rt.channels);
+        let pending_frames = (rt.pending_f32.len() / ch) as u64;
+        let total_input_frames = rt.fed_frames.saturating_add(pending_frames);
+        if total_input_frames > 0 {
+            let expected_pts_us = base_pts_us
+                .saturating_add(samples_to_us(total_input_frames, rt.sample_rate) as i64);
+            let gap_us = frame.pts_us.saturating_sub(expected_pts_us);
+            if gap_us > AUDIO_GAP_PAD_THRESHOLD_US {
+                let capped_us = gap_us.min(MAX_GAP_PAD_US) as u128;
+                let gap_frames =
+                    ((capped_us * u128::from(rt.sample_rate)) / 1_000_000u128) as usize;
+                if gap_frames > 0 {
+                    let extra_samples = gap_frames.saturating_mul(ch);
+                    rt.pending_f32
+                        .resize(rt.pending_f32.len().saturating_add(extra_samples), 0.0);
+                }
+            }
         }
 
         let adapted = if frame.channels != rt.channels {

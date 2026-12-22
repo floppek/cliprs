@@ -7,7 +7,7 @@
 //! On other Unix platforms, exposes deterministic fallback endpoints so UI settings and CLI
 //! diagnostics operate cleanly.
 
-use cliprs_common::Result;
+use cliprs_common::{AudioTrackKind, Result};
 
 /// Direction of an OS audio endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,22 +68,113 @@ pub fn enumerate_audio_devices() -> Result<AudioDeviceList> {
         crate::macos::enumerate_audio_devices()
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        Ok(AudioDeviceList {
-            render_devices: vec![AudioDeviceInfo {
-                id: "default-render".to_string(),
-                name: "Default System Output".to_string(),
-                flow: AudioDeviceFlow::Render,
-                is_default: true,
-            }],
-            capture_devices: vec![AudioDeviceInfo {
-                id: "default-capture".to_string(),
-                name: "Default Microphone".to_string(),
-                flow: AudioDeviceFlow::Capture,
-                is_default: true,
-            }],
-        })
+        crate::linux::enumerate_audio_devices()
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Ok(default_fallback_device_list())
+    }
+}
+
+/// Default fallback device list used when native enumeration is unavailable (e.g. `pactl`
+/// missing on Linux).
+#[cfg(any(
+    target_os = "linux",
+    not(any(target_os = "windows", target_os = "macos"))
+))]
+pub(crate) fn default_fallback_device_list() -> AudioDeviceList {
+    AudioDeviceList {
+        render_devices: vec![AudioDeviceInfo {
+            id: "default-render".to_string(),
+            name: "Default System Output".to_string(),
+            flow: AudioDeviceFlow::Render,
+            is_default: true,
+        }],
+        capture_devices: vec![AudioDeviceInfo {
+            id: "default-capture".to_string(),
+            name: "Default Microphone".to_string(),
+            flow: AudioDeviceFlow::Capture,
+            is_default: true,
+        }],
+    }
+}
+
+/// Resolve a configured `device_id` to a PulseAudio / PipeWire `parec --device` argument.
+pub fn resolve_pulse_device(kind: AudioTrackKind, device_id: Option<&str>) -> String {
+    let trimmed = device_id.map(str::trim).unwrap_or("");
+    match kind {
+        AudioTrackKind::GameSystem => {
+            if trimmed.is_empty() || trimmed == "default-render" {
+                "@DEFAULT_MONITOR@".to_string()
+            } else if trimmed.starts_with('@') || trimmed.ends_with(".monitor") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.monitor")
+            }
+        }
+        AudioTrackKind::Microphone => {
+            if trimmed.is_empty() || trimmed == "default-capture" {
+                "@DEFAULT_SOURCE@".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        AudioTrackKind::VoiceChat => "@DEFAULT_MONITOR@".to_string(),
+    }
+}
+
+/// Parse `pactl list short sinks` and `pactl list short sources` output into an
+/// [`AudioDeviceList`]. `.monitor` sources are excluded from `capture_devices`.
+pub fn parse_pactl_devices(
+    sinks_output: &str,
+    sources_output: &str,
+    default_sink: Option<&str>,
+    default_source: Option<&str>,
+) -> AudioDeviceList {
+    let default_sink = default_sink.map(str::trim).filter(|s| !s.is_empty());
+    let default_source = default_source.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut render_devices = Vec::new();
+    for line in sinks_output.lines() {
+        let mut fields = line.split('\t');
+        let _idx = fields.next();
+        let Some(name) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let is_default = default_sink.is_some_and(|d| d == name);
+        render_devices.push(AudioDeviceInfo {
+            id: name.to_string(),
+            name: name.to_string(),
+            flow: AudioDeviceFlow::Render,
+            is_default,
+        });
+    }
+
+    let mut capture_devices = Vec::new();
+    for line in sources_output.lines() {
+        let mut fields = line.split('\t');
+        let _idx = fields.next();
+        let Some(name) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if name.ends_with(".monitor") {
+            continue;
+        }
+        let is_default = default_source.is_some_and(|d| d == name);
+        capture_devices.push(AudioDeviceInfo {
+            id: name.to_string(),
+            name: name.to_string(),
+            flow: AudioDeviceFlow::Capture,
+            is_default,
+        });
+    }
+
+    AudioDeviceList {
+        render_devices,
+        capture_devices,
     }
 }
 

@@ -608,13 +608,26 @@ fn open_endpoint_session(device_id: Option<&str>, loopback: bool) -> Result<Wasa
     }
     .map_err(|e| ClipError::Audio(format!("CoCreateInstance(MMDeviceEnumerator) failed: {e}")))?;
 
+    let flow = if loopback { eRender } else { eCapture };
     let device: IMMDevice = if let Some(id) = device_id.filter(|s| !s.trim().is_empty()) {
         let wide_id = HSTRING::from(id);
-        unsafe { enumerator.GetDevice(PCWSTR(wide_id.as_ptr())) }.map_err(|e| {
-            ClipError::Audio(format!("IMMDeviceEnumerator::GetDevice({id}) failed: {e}"))
-        })?
+        match unsafe { enumerator.GetDevice(PCWSTR(wide_id.as_ptr())) } {
+            Ok(dev) => dev,
+            Err(e) => {
+                warn!(
+                    device_id = id,
+                    loopback,
+                    error = %e,
+                    "saved WASAPI device unavailable; falling back to system default endpoint"
+                );
+                unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(|def_err| {
+                    ClipError::Audio(format!(
+                        "GetDevice({id}) failed ({e}) and GetDefaultAudioEndpoint(loopback={loopback}) failed: {def_err}"
+                    ))
+                })?
+            }
+        }
     } else {
-        let flow = if loopback { eRender } else { eCapture };
         unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.map_err(|e| {
             ClipError::Audio(format!(
                 "GetDefaultAudioEndpoint(loopback={loopback}) failed: {e}"

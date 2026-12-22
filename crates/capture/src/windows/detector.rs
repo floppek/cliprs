@@ -151,7 +151,7 @@ pub fn inspect_window(
     let path = read_process_path(pid).unwrap_or_default();
     let process_name = extract_process_basename(&path);
 
-    let mut classification = classify_window(
+    let classification = classify_window(
         &class_name,
         &process_name,
         rect,
@@ -161,34 +161,13 @@ pub fn inspect_window(
         allowlist,
     );
 
-    if classification != WindowClassification::Excluded
-        && classification != WindowClassification::AllowlistedWindow
-    {
-        let path = path.to_ascii_lowercase().replace('\\', "/");
-        let java_game = matches!(
-            process_name.to_ascii_lowercase().as_str(),
-            "javaw.exe" | "java.exe"
-        ) && title.to_ascii_lowercase().contains("minecraft");
-        let recognized = crate::detector_logic::known_game_process(&process_name)
-            || java_game
-            || matches!(
-                class_name.as_str(),
-                "UnityWndClass" | "UnrealWindow" | "Valve001"
-            )
-            || [
-                "/steamapps/common/",
-                "/epic games/",
-                "/gog games/",
-                "/xboxgames/",
-            ]
-            .iter()
-            .any(|marker| path.contains(marker));
-        if !recognized {
-            classification = WindowClassification::NormalWindow;
-        } else if classification == WindowClassification::NormalWindow {
-            classification = WindowClassification::KnownGame;
-        }
-    }
+    let classification = crate::detector_logic::refine_windows_classification(
+        classification,
+        &process_name,
+        &class_name,
+        &title,
+        &path,
+    );
     let game_tag = format_game_tag(&title, &process_name);
     let is_borderless = classification == WindowClassification::BorderlessFullscreen;
     let is_fullscreen = matches!(

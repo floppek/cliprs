@@ -1867,7 +1867,7 @@ fn is_excluded_macos_app(
 ) -> bool {
     if let Some(bid) = bundle_id {
         let lower_bid = bid.to_ascii_lowercase();
-        if lower_bid == "org.cliprs.app" || lower_bid.starts_with("com.apple.") {
+        if lower_bid.starts_with("org.cliprs.") || lower_bid.starts_with("com.apple.") {
             return true;
         }
     }
@@ -2497,6 +2497,15 @@ objc[57780]: class `NSKVONotifying_AVCaptureScreenInput' not linked into applica
             .expect("explicitly allowlisted Devin should be detected");
         assert!(allowed_devin.is_allowlisted);
         assert_eq!(allowed_devin.game_tag, "Devin");
+
+        // Self-exclusion must cover both release (`org.cliprs.app`) and `--local` bundle IDs.
+        let local_self = MacOsFrontmostApp {
+            name: "cliprs".to_string(),
+            pid: 5555,
+            bundle_id: Some("org.cliprs.app.local".to_string()),
+            executable_path: Some("/Applications/cliprs.app/Contents/MacOS/cliprs".to_string()),
+        };
+        assert!(classify_macos_frontmost_app(&local_self, &[]).is_none());
     }
 
     #[test]

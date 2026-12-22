@@ -574,7 +574,16 @@ mod tests {
             assert_eq!(fallback_hwnd.name(), "test-pattern");
             assert!(fallback_hwnd.fallback_reason().is_some());
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                matches!(ctx.name(), "ffmpeg-x11grab" | "wayland-pipewire"),
+                "unexpected Linux capture backend: {}",
+                ctx.name()
+            );
+            assert!(ctx.fallback_reason().is_none());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             assert_eq!(ctx.name(), "test-pattern");
             assert!(ctx.fallback_reason().is_some());

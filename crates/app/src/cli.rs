@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cliprs_audio::enumerate_audio_devices;
-use cliprs_capture::{detect_active_game, enumerate_monitors};
+use cliprs_capture::{detect_active_game, enumerate_displays};
 use cliprs_common::{AppConfig, CaptureTarget, ClipError, ResolutionPreset, Result, VideoCodec};
 use cliprs_editor::{
     compress_for_target, trim_clip, CompressOptions, TrimOptions, DISCORD_FREE_TARGET_MB,
@@ -651,21 +651,29 @@ fn run_info(config: &AppConfig, config_path: &std::path::Path) {
         }
     }
 
-    println!("\nDetected Monitors:");
-    let monitors = enumerate_monitors();
-    if monitors.is_empty() {
+    println!("\nDetected Displays:");
+    let displays = enumerate_displays();
+    if displays.is_empty() {
         println!("  (none reported on {})", std::env::consts::OS);
     } else {
-        for m in monitors {
-            let primary = if m.is_primary { " [primary]" } else { "" };
+        for d in displays {
+            let primary = if d.is_primary { " [primary]" } else { "" };
             println!(
-                "  - [{}] {} ({}x{} at {},{}){primary}",
-                m.index,
-                m.name,
-                m.rect.width(),
-                m.rect.height(),
-                m.rect.left,
-                m.rect.top
+                "  - [{}] {} ({}x{}){primary}",
+                d.index, d.name, d.width, d.height
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        println!("\nPermissions:");
+        if cliprs_capture::has_screen_recording_permission() {
+            println!("  Screen Recording : Granted");
+        } else {
+            println!(
+                "  Screen Recording : Not granted \
+                 (grant in System Settings > Privacy & Security > Screen & System Audio Recording)"
             );
         }
     }

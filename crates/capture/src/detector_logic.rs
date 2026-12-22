@@ -497,6 +497,128 @@ pub fn is_launcher(name: &str) -> bool {
         )
 }
 
+pub fn is_non_game_desktop_app(process_name: &str) -> bool {
+    let base = extract_process_basename(process_name);
+    let lower = base.trim().to_ascii_lowercase();
+    let stem = strip_exe_suffix(&lower);
+    matches!(
+        stem,
+        // Browsers
+        "chrome"
+            | "msedge"
+            | "firefox"
+            | "brave"
+            | "opera"
+            | "vivaldi"
+            | "arc"
+            | "waterfox"
+            | "zen"
+            | "chromium"
+            // IDEs, editors, terminals
+            | "code"
+            | "devenv"
+            | "idea64"
+            | "clion64"
+            | "rider64"
+            | "pycharm64"
+            | "webstorm64"
+            | "zed"
+            | "windowsterminal"
+            | "wt"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "alacritty"
+            | "wezterm-gui"
+            | "notepad"
+            | "notepad++"
+            // Chat, media, recording, self
+            | "discord"
+            | "slack"
+            | "teams"
+            | "ms-teams"
+            | "telegram"
+            | "spotify"
+            | "vlc"
+            | "mpv"
+            | "obs64"
+            | "obs32"
+            | "cliprs"
+            | "cliprs-app"
+    )
+}
+
+pub fn is_known_game_window(
+    process_name: &str,
+    class_name: &str,
+    title: &str,
+    full_path: &str,
+) -> bool {
+    let path = full_path.to_ascii_lowercase().replace('\\', "/");
+    let lower_proc = process_name.to_ascii_lowercase();
+    let java_game = matches!(lower_proc.as_str(), "javaw.exe" | "java.exe" | "java")
+        && title.to_ascii_lowercase().contains("minecraft");
+    known_game_process(process_name)
+        || java_game
+        || matches!(
+            class_name,
+            "UnityWndClass"
+                | "UnrealWindow"
+                | "Valve001"
+                | "SDL_app"
+                | "GLFW30"
+                | "CryENGINE"
+                | "grcWindow"
+                | "RiotWindowClass"
+                | "LWJGL"
+        )
+        || [
+            "/steamapps/common/",
+            "/epic games/",
+            "/gog games/",
+            "/xboxgames/",
+            "/riot games/",
+            "/ea games/",
+            "/ubisoft game launcher/games/",
+            "/battle.net/",
+        ]
+        .iter()
+        .any(|marker| path.contains(marker))
+}
+
+/// Refine a geometry-based Windows classification with launcher/non-game exclusions and
+/// known-game promotion. Unrecognized fullscreen/borderless windows remain candidates so
+/// indie games, emulators, and custom install paths continue to auto-detect.
+pub fn refine_windows_classification(
+    base: WindowClassification,
+    process_name: &str,
+    class_name: &str,
+    title: &str,
+    full_path: &str,
+) -> WindowClassification {
+    if matches!(
+        base,
+        WindowClassification::Excluded | WindowClassification::AllowlistedWindow
+    ) {
+        return base;
+    }
+    if is_launcher(process_name) || is_non_game_desktop_app(process_name) {
+        return WindowClassification::NormalWindow;
+    }
+    if matches!(
+        base,
+        WindowClassification::Fullscreen | WindowClassification::BorderlessFullscreen
+    ) {
+        return base;
+    }
+    if base == WindowClassification::NormalWindow
+        && is_known_game_window(process_name, class_name, title, full_path)
+    {
+        return WindowClassification::KnownGame;
+    }
+    base
+}
+
 pub fn known_game_process(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     let stem = strip_exe_suffix(&lower);
@@ -1042,5 +1164,110 @@ mod tests {
             assert!(!known_game_process(app));
         }
         assert!(!known_game_process("chrome.exe"));
+    }
+
+    #[test]
+    fn refine_windows_classification_keeps_unknown_fullscreen_games_and_blocks_desktop_apps() {
+        // Unrecognized fullscreen indie game remains Fullscreen.
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::Fullscreen,
+                "MyIndieGame.exe",
+                "CustomClass",
+                "My Indie Game",
+                r"D:\Games\MyIndieGame\MyIndieGame.exe",
+            ),
+            WindowClassification::Fullscreen
+        );
+        // Unrecognized borderless fullscreen emulator remains BorderlessFullscreen.
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::BorderlessFullscreen,
+                "pcsx2-qt.exe",
+                "Qt662QWindowIcon",
+                "PCSX2",
+                r"D:\Emulators\PCSX2\pcsx2-qt.exe",
+            ),
+            WindowClassification::BorderlessFullscreen
+        );
+        // Fullscreen browsers, IDEs, chat, media players, OBS, Cliprs, and launchers are excluded.
+        for app in [
+            "chrome.exe",
+            "msedge.exe",
+            "firefox.exe",
+            "Discord.exe",
+            "Code.exe",
+            "WindowsTerminal.exe",
+            "vlc.exe",
+            "obs64.exe",
+            "cliprs.exe",
+            "Steam.exe",
+            "EpicGamesLauncher.exe",
+        ] {
+            assert_eq!(
+                refine_windows_classification(
+                    WindowClassification::Fullscreen,
+                    app,
+                    "Chrome_WidgetWin_1",
+                    app,
+                    "",
+                ),
+                WindowClassification::NormalWindow,
+                "{app} should not auto-detect as a fullscreen game"
+            );
+        }
+        // Windowed known games, engine classes, and store paths promote to KnownGame.
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::NormalWindow,
+                "cs2.exe",
+                "SDL_app",
+                "Counter-Strike 2",
+                r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe",
+            ),
+            WindowClassification::KnownGame
+        );
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::NormalWindow,
+                "SomeNewUnityGame.exe",
+                "UnityWndClass",
+                "New Game",
+                r"D:\Custom\NewGame.exe",
+            ),
+            WindowClassification::KnownGame
+        );
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::NormalWindow,
+                "javaw.exe",
+                "GLFW30",
+                "Minecraft 1.21.4",
+                r"C:\Users\user\AppData\Roaming\.minecraft\runtime\bin\javaw.exe",
+            ),
+            WindowClassification::KnownGame
+        );
+        // Allowlisted non-game app stays AllowlistedWindow.
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::AllowlistedWindow,
+                "chrome.exe",
+                "Chrome_WidgetWin_1",
+                "WebGL Game",
+                "",
+            ),
+            WindowClassification::AllowlistedWindow
+        );
+        // Excluded windows stay Excluded.
+        assert_eq!(
+            refine_windows_classification(
+                WindowClassification::Excluded,
+                "cs2.exe",
+                "SDL_app",
+                "CS2",
+                "",
+            ),
+            WindowClassification::Excluded
+        );
     }
 }

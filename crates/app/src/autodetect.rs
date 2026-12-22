@@ -16,7 +16,8 @@ use parking_lot::Mutex;
 pub const DEFAULT_AUTODETECT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Default consecutive misses required before emitting [`AutoDetectEvent::GameStopped`]
-pub const DEFAULT_STOP_HYSTERESIS_POLLS: u32 = 1;
+/// (750 ms at the 250 ms polling cadence) so transient focus flickers do not wipe the buffer.
+pub const DEFAULT_STOP_HYSTERESIS_POLLS: u32 = 3;
 
 /// State transition emitted by [`GameAutoDetector`] when the active game changes.
 #[derive(Debug, Clone, PartialEq, Eq)]

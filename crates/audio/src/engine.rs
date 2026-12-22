@@ -46,6 +46,9 @@ pub struct AudioEngineOptions {
     pub force_synthetic: bool,
     /// Bounded output channel capacity when no custom callback is provided.
     pub queue_capacity: usize,
+    /// When `true` (default), individual track init/start failures are logged and skipped so
+    /// e.g. a missing microphone does not disable system/game audio capture.
+    pub best_effort_tracks: bool,
 }
 
 impl AudioEngineOptions {
@@ -56,6 +59,7 @@ impl AudioEngineOptions {
             target_game_pid: None,
             force_synthetic: false,
             queue_capacity: DEFAULT_OUTPUT_QUEUE_CAPACITY,
+            best_effort_tracks: true,
         }
     }
 }
@@ -222,6 +226,7 @@ impl MultiTrackAudioEngine {
         options.config.validate()?;
 
         let mut specs = Vec::new();
+        let mut last_init_err: Option<ClipError> = None;
         let track_defs = [
             (AudioTrackKind::GameSystem, &options.config.game_system),
             (AudioTrackKind::Microphone, &options.config.microphone),
@@ -232,6 +237,13 @@ impl MultiTrackAudioEngine {
             if !settings.enabled {
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            if !options.force_synthetic && kind == AudioTrackKind::VoiceChat {
+                warn!(
+                    "Track 3 (VoiceChat) per-process loopback requires Windows; skipping on Linux"
+                );
+                continue;
+            }
             let track_id = kind.default_track_id();
             let capture = create_platform_capture_backend(
                 kind,
@@ -240,14 +252,27 @@ impl MultiTrackAudioEngine {
                 options.clock.clone(),
                 options.force_synthetic,
             );
-            let encoder = create_initialized_audio_encoder(
+            let encoder = match create_initialized_audio_encoder(
                 options.config.codec,
                 track_id,
                 kind,
                 options.config.sample_rate,
                 options.config.channels,
                 options.config.bitrate_kbps,
-            )?;
+            ) {
+                Ok(enc) => enc,
+                Err(err) if options.best_effort_tracks => {
+                    warn!(
+                        track_id,
+                        ?kind,
+                        error = %err,
+                        "failed to initialize audio encoder for track; continuing with remaining tracks"
+                    );
+                    last_init_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             specs.push(AudioTrackSpec {
                 capture,
                 encoder,
@@ -255,23 +280,46 @@ impl MultiTrackAudioEngine {
             });
         }
 
-        Self::start_with_tracks(
+        if specs.is_empty() {
+            if let Some(err) = last_init_err {
+                return Err(err);
+            }
+        }
+
+        Self::start_with_tracks_with_policy(
             &options.config,
             options.clock,
             specs,
             options.queue_capacity,
             callback,
+            options.best_effort_tracks,
         )
     }
 
-    /// Start the engine with caller-supplied capture backends and encoders (e.g. for custom
-    /// pipelines or integration tests).
+    /// Start the engine with caller-supplied capture backends and encoders (strict mode:
+    /// any single track startup failure aborts and returns `Err`).
     pub fn start_with_tracks(
         config: &AudioConfig,
         clock: SharedMediaClock,
         tracks: Vec<AudioTrackSpec>,
         queue_capacity: usize,
         callback: Option<AudioPacketCallback>,
+    ) -> Result<Self> {
+        Self::start_with_tracks_with_policy(config, clock, tracks, queue_capacity, callback, false)
+    }
+
+    /// Start the engine with caller-supplied tracks and an explicit failure-isolation policy.
+    ///
+    /// When `best_effort` is `true`, a track whose `capture.start()` fails is logged and
+    /// skipped so healthy tracks keep recording; `Err` is returned only if every requested
+    /// track fails to start.
+    pub fn start_with_tracks_with_policy(
+        config: &AudioConfig,
+        clock: SharedMediaClock,
+        tracks: Vec<AudioTrackSpec>,
+        queue_capacity: usize,
+        callback: Option<AudioPacketCallback>,
+        best_effort: bool,
     ) -> Result<Self> {
         config.validate()?;
 
@@ -286,7 +334,9 @@ impl MultiTrackAudioEngine {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let dropped_counter = Arc::new(AtomicU64::new(0));
-        let mut handles: Vec<TrackWorkerHandle> = Vec::with_capacity(tracks.len());
+        let requested_count = tracks.len();
+        let mut last_start_err: Option<ClipError> = None;
+        let mut handles: Vec<TrackWorkerHandle> = Vec::with_capacity(requested_count);
 
         for mut spec in tracks {
             let track_id = spec.capture.track_id();
@@ -304,6 +354,16 @@ impl MultiTrackAudioEngine {
                 spec.capture
                     .start(config.sample_rate, config.channels, &raw_capture_settings)
             {
+                if best_effort {
+                    warn!(
+                        track_id,
+                        ?kind,
+                        error = %err,
+                        "failed to start audio capture for track; continuing with remaining tracks"
+                    );
+                    last_start_err = Some(err);
+                    continue;
+                }
                 // Cleanly stop any already-started tracks before returning error.
                 stop_flag.store(true, Ordering::Release);
                 for mut started in handles {
@@ -358,6 +418,12 @@ impl MultiTrackAudioEngine {
                 packets_emitted,
                 worker: Some(worker),
             });
+        }
+
+        if requested_count > 0 && handles.is_empty() {
+            if let Some(err) = last_start_err {
+                return Err(err);
+            }
         }
 
         info!(

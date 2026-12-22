@@ -1,10 +1,48 @@
 //! PulseAudio and PipeWire's PulseAudio compatibility server via parec.
 use crate::{
-    clock::TrackPtsTracker, AudioCaptureBackend, AudioPcmFrame, AudioTrackKind, AudioTrackSettings,
-    Result, SharedMediaClock,
+    clock::TrackPtsTracker,
+    devices::{default_fallback_device_list, parse_pactl_devices, AudioDeviceList},
+    AudioCaptureBackend, AudioPcmFrame, AudioTrackKind, AudioTrackSettings, Result,
+    SharedMediaClock,
 };
 use cliprs_common::linux_pipe::MediaPipe;
 use std::{process::Command, time::Duration};
+
+fn run_pactl(args: &[&str]) -> Option<String> {
+    let out = Command::new("pactl").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Enumerate PulseAudio / PipeWire sinks and non-monitor sources via `pactl`, falling back
+/// to default pseudo-devices if `pactl` is unavailable or returns no entries.
+pub(crate) fn enumerate_audio_devices() -> Result<AudioDeviceList> {
+    let sinks = run_pactl(&["list", "short", "sinks"]);
+    let sources = run_pactl(&["list", "short", "sources"]);
+    let default_sink = run_pactl(&["get-default-sink"]);
+    let default_source = run_pactl(&["get-default-source"]);
+
+    let (Some(sinks), Some(sources)) = (sinks, sources) else {
+        return Ok(default_fallback_device_list());
+    };
+
+    let mut list = parse_pactl_devices(
+        &sinks,
+        &sources,
+        default_sink.as_deref(),
+        default_source.as_deref(),
+    );
+    let fallback = default_fallback_device_list();
+    if list.render_devices.is_empty() {
+        list.render_devices = fallback.render_devices;
+    }
+    if list.capture_devices.is_empty() {
+        list.capture_devices = fallback.capture_devices;
+    }
+    Ok(list)
+}
 
 pub struct PulseSource {
     kind: AudioTrackKind,
@@ -36,10 +74,11 @@ impl AudioCaptureBackend for PulseSource {
     fn track_kind(&self) -> AudioTrackKind {
         self.kind
     }
-    fn start(&mut self, rate: u32, channels: u16, _: &AudioTrackSettings) -> Result<()> {
+    fn start(&mut self, rate: u32, channels: u16, settings: &AudioTrackSettings) -> Result<()> {
         let source = match self.kind {
-            AudioTrackKind::GameSystem => "@DEFAULT_MONITOR@",
-            AudioTrackKind::Microphone => "@DEFAULT_SOURCE@",
+            AudioTrackKind::GameSystem | AudioTrackKind::Microphone => {
+                crate::devices::resolve_pulse_device(self.kind, settings.device_id.as_deref())
+            }
             AudioTrackKind::VoiceChat => {
                 return Err(cliprs_common::ClipError::PlatformUnsupported(
                     "Per-process audio requires Windows".into(),
@@ -52,7 +91,7 @@ impl AudioCaptureBackend for PulseSource {
             "--format=float32le",
             "--latency-msec=20",
             "--device",
-            source,
+            &source,
             "--rate",
             &rate.to_string(),
             "--channels",
@@ -66,7 +105,7 @@ impl AudioCaptureBackend for PulseSource {
         Ok(())
     }
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<AudioPcmFrame>> {
-        let (Some(stream), Some(tracker)) = (&self.stream, &mut self.tracker) else {
+        let (Some(stream), Some(tracker)) = (&mut self.stream, &mut self.tracker) else {
             return Ok(None);
         };
         let Some(data) = stream.read(timeout)? else {
@@ -74,8 +113,10 @@ impl AudioCaptureBackend for PulseSource {
         };
         let pts_us = tracker.next_pts_us(data.len() / 4 / usize::from(self.channels));
         let samples = data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         Ok(Some(AudioPcmFrame {
             track_id: self.track_id(),

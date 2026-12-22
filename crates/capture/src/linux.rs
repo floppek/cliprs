@@ -5,6 +5,7 @@ use crate::{
 };
 use cliprs_common::{find_ffmpeg, linux_pipe::MediaPipe, ClipError};
 use std::{
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
@@ -51,27 +52,86 @@ pub fn detect(allowlist: &[String]) -> Option<CapturedWindowInfo> {
     let mut fields = names.split('\0');
     let instance = fields.next()?;
     let class_name = fields.next().unwrap_or(instance);
+    let read_title = |win| -> String {
+        for (name, ty) in [
+            (b"_NET_WM_NAME".as_slice(), b"UTF8_STRING".as_slice()),
+            (b"WM_NAME".as_slice(), b"STRING".as_slice()),
+        ] {
+            let Some(atom_r) = c
+                .intern_atom(true, name)
+                .ok()
+                .and_then(|ck| ck.reply().ok())
+            else {
+                continue;
+            };
+            let Some(ty_r) = c.intern_atom(true, ty).ok().and_then(|ck| ck.reply().ok()) else {
+                continue;
+            };
+            if atom_r.atom == 0 || ty_r.atom == 0 {
+                continue;
+            }
+            if let Some(prop) = c
+                .get_property(false, win, atom_r.atom, ty_r.atom, 0, 256)
+                .ok()
+                .and_then(|ck| ck.reply().ok())
+            {
+                let text = String::from_utf8_lossy(&prop.value).trim().to_string();
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+        String::new()
+    };
+    let is_ewmh_fullscreen = |win| -> bool {
+        let Some(state_atom) = c
+            .intern_atom(true, b"_NET_WM_STATE")
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+        else {
+            return false;
+        };
+        let Some(fs_atom) = c
+            .intern_atom(true, b"_NET_WM_STATE_FULLSCREEN")
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+        else {
+            return false;
+        };
+        if state_atom.atom == 0 || fs_atom.atom == 0 {
+            return false;
+        }
+        c.get_property(false, win, state_atom.atom, AtomEnum::ATOM, 0, 32)
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+            .and_then(|reply| Some(reply.value32()?.any(|atom| atom == fs_atom.atom)))
+            .unwrap_or(false)
+    };
+    let title = read_title(window);
+    let fullscreen = is_ewmh_fullscreen(window);
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
     let process = exe.file_name().and_then(|s| s.to_str()).unwrap_or(instance);
     let candidates = [process, class_name, instance];
     let allowed = candidates
         .iter()
         .any(|n| crate::is_process_allowlisted(n, allowlist));
+    let exe_str = exe.to_string_lossy();
     let known = candidates.iter().any(|n| {
         detector_logic::known_game_process(n)
+            || detector_logic::is_known_game_window(n, class_name, &title, &exe_str)
             || n.starts_with("steam_app_")
             || matches!(
                 n.to_ascii_lowercase().as_str(),
                 "minecraft" | "hl2_linux" | "dota2" | "cs2" | "steam_appid"
             )
     });
-    if !allowed
-        && (candidates.iter().any(|n| detector_logic::is_launcher(n))
-            || !(known || exe.to_string_lossy().contains("/steamapps/common/")))
-    {
+    let excluded_app = candidates
+        .iter()
+        .any(|n| detector_logic::is_launcher(n) || detector_logic::is_non_game_desktop_app(n));
+    if !allowed && (excluded_app || !(known || fullscreen)) {
         return None;
     }
-    let tag = if class_name.is_empty() || class_name.starts_with("steam_app_") {
+    let tag_fallback = if class_name.is_empty() || class_name.starts_with("steam_app_") {
         process
     } else {
         class_name
@@ -79,12 +139,16 @@ pub fn detect(allowlist: &[String]) -> Option<CapturedWindowInfo> {
     Some(CapturedWindowInfo {
         hwnd: window as isize,
         pid,
-        title: tag.into(),
+        title: if title.is_empty() {
+            tag_fallback.into()
+        } else {
+            title.clone()
+        },
         class_name: class_name.into(),
         process_name: process.into(),
-        game_tag: crate::format_game_tag("", tag),
+        game_tag: crate::format_game_tag(&title, tag_fallback),
         rect: WindowRect::default(),
-        is_fullscreen: false,
+        is_fullscreen: fullscreen,
         is_borderless: false,
         is_allowlisted: allowed,
     })
@@ -95,6 +159,7 @@ pub struct LinuxCapture {
     portal: bool,
     source: Option<MediaPipe>,
     started: Option<Instant>,
+    last_timestamp_us: i64,
     width: u32,
     height: u32,
 }
@@ -113,7 +178,12 @@ impl CaptureBackend for LinuxCapture {
                 crate::ResolutionPreset::Source => (0, 0),
                 preset => preset.resolve(1920, 1080),
             };
-            let mut command = Command::new("/usr/bin/python3");
+            let python = if Path::new("/usr/bin/python3").is_file() {
+                "/usr/bin/python3"
+            } else {
+                "python3"
+            };
+            let mut command = Command::new(python);
             command.args([
                 "-I",
                 "-c",
@@ -130,6 +200,7 @@ impl CaptureBackend for LinuxCapture {
             ]);
             self.source = Some(MediaPipe::portal(&mut command)?);
             self.started = Some(Instant::now());
+            self.last_timestamp_us = -1;
             self.width = 0;
             return Ok(());
         }
@@ -163,7 +234,9 @@ impl CaptureBackend for LinuxCapture {
             "-i",
             &display,
             "-vf",
-            &format!("scale={width}:{height}:flags=fast_bilinear"),
+            &format!(
+                "scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+            ),
             "-pix_fmt",
             "bgra",
             "-f",
@@ -178,6 +251,7 @@ impl CaptureBackend for LinuxCapture {
         self.width = width;
         self.height = height;
         self.started = Some(Instant::now());
+        self.last_timestamp_us = -1;
         Ok(())
     }
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
@@ -191,13 +265,10 @@ impl CaptureBackend for LinuxCapture {
                 .ok_or_else(|| ClipError::Capture("Missing portal stream dimensions".into()))?;
         }
         Ok(frame.map(|data| {
-            CapturedFrame::from_cpu_bgra(
-                start.elapsed().as_micros() as i64,
-                self.width,
-                self.height,
-                self.width * 4,
-                data.into(),
-            )
+            let raw_ts = start.elapsed().as_micros() as i64;
+            let ts = raw_ts.max(self.last_timestamp_us.saturating_add(1));
+            self.last_timestamp_us = ts;
+            CapturedFrame::from_cpu_bgra(ts, self.width, self.height, self.width * 4, data.into())
         }))
     }
     fn is_running(&self) -> bool {
