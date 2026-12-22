@@ -6,6 +6,8 @@ fn main() {
         return;
     }
 
+    // Build scripts compile for the host, so `cc` must be available on every platform; the
+    // target-OS check above keeps the Objective-C bridge macOS-only.
     cc::Build::new()
         .file("src/macos_sck.m")
         .flag("-fobjc-arc")

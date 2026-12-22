@@ -700,11 +700,11 @@ where
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
         MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
         MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
-        MFVideoInterlace_Progressive, MF_MPEG4SINK_MOOV_BEFORE_MDAT, MF_MT_AAC_PAYLOAD_TYPE,
-        MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-        MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+        MFVideoInterlace_Progressive, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
         MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
         MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
         MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_TRANSCODE_CONTAINERTYPE,
@@ -841,7 +841,12 @@ where
             writer_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             writer_attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
             writer_attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            let _ = writer_attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
+            // Do not set MF_MPEG4SINK_MOOV_BEFORE_MDAT here. The MPEG-4 sink only supports the
+            // extra copy/remux that attribute requests for the fragmented container; combined with
+            // MFTranscodeContainerType_MPEG4 it makes IMFSinkWriter::Finalize fail with
+            // 0x80070005, and switching to MFTranscodeContainerType_FMPEG4 instead yields a
+            // fragmented MP4 that cliprs' own demuxer cannot read. Output keeps `moov` after
+            // `mdat` (no fast-start) as a result.
         }
 
         let part_wide = path_to_wide_null(&part_path);
