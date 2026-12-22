@@ -1,0 +1,49 @@
+# Rust / Cargo build outputs
+/target/
+/dist/
+/dist-out/
+**/*.rs.bk
+*.pdb
+
+# Release / packaging artifacts
+*.dmg
+*.app/
+*.zip
+
+# Local credentials & secrets (never commit)
+.env
+.env.*
+nestrip_credentials.json
+.nestrip_credentials.json.*.tmp
+/config.toml
+*.mp4.part
+*.pem
+*.key
+*.p12
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local test recordings / clips / logs
+*.mp4
+*.mkv
+*.wav
+*.h264
+*.hevc
+*.aac
+*.log
+/clips/
+/tmp/
+
+# Local Python test caches
+__pycache__/
+*.pyc
+*.tar.gz

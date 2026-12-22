@@ -1,0 +1,1092 @@
+//! Core live recording pipeline orchestrating capture, video encoding, in-memory GOP ring
+//! buffering, and asynchronous MP4 export.
+//!
+//! Designed for zero disk writes during continuous replay buffering and clean extension by
+//! Phase 2 (multi-track WASAPI audio + global hotkeys/tray) and Phase 3 (`egui` UI).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use chrono::Local;
+use cliprs_audio::{AudioEngineOptions, MultiTrackAudioEngine, SharedMediaClock};
+use cliprs_buffer::{BufferStats, ClipExporter, ExportReport, PushOutcome, ReplayRingBuffer};
+use cliprs_capture::{create_capture_context, sanitize_tag_for_filename};
+use cliprs_common::{
+    AppConfig, AudioTrackKind, CaptureBackend, CaptureTarget, ClipError, EncodedAudioPacket,
+    EncodedVideoPacket, Result,
+};
+use cliprs_encoder::create_video_encoder_with_preset;
+use crossbeam_channel::{bounded, Receiver};
+use parking_lot::Mutex;
+
+/// Snapshot of live runtime metrics from [`RecordingPipeline`].
+#[derive(Debug, Clone, Default)]
+pub struct PipelineStats {
+    pub is_running: bool,
+    pub waiting_for_game: bool,
+    pub capture_backend: String,
+    pub capture_fallback_reason: Option<String>,
+    pub encoder_backend: String,
+    pub encoder_is_hardware: bool,
+    pub captured_frames: u64,
+    pub encoded_packets: u64,
+    pub keyframes_encoded: u64,
+    pub audio_packets_encoded: u64,
+    pub active_audio_tracks: Vec<AudioTrackKind>,
+    pub peak_buffer_bytes: usize,
+    pub current_target_name: Option<String>,
+    pub last_error: Option<String>,
+    pub buffer: BufferStats,
+}
+
+#[derive(Debug, Default)]
+struct SharedPipelineMetrics {
+    capture_backend: String,
+    capture_fallback_reason: Option<String>,
+    encoder_backend: String,
+    encoder_is_hardware: bool,
+    captured_frames: u64,
+    encoded_packets: u64,
+    keyframes_encoded: u64,
+    audio_packets_encoded: u64,
+    active_audio_tracks: Vec<AudioTrackKind>,
+    peak_buffer_bytes: usize,
+    active_game_tag: Option<String>,
+    capture_target_name: Option<String>,
+    last_error: Option<String>,
+}
+
+impl SharedPipelineMetrics {
+    fn effective_target_name(&self) -> Option<String> {
+        self.active_game_tag
+            .clone()
+            .or_else(|| self.capture_target_name.clone())
+    }
+}
+
+/// Reusable live replay recording engine shared by CLI, tray/hotkeys, and GUI.
+///
+/// Runs video capture and encoding on a dedicated `cliprs-pipeline` worker thread alongside
+/// [`MultiTrackAudioEngine`] synchronized via a shared [`SharedMediaClock`], feeds compressed
+/// video and multi-track audio packets into a strictly in-memory [`ReplayRingBuffer`] (0 B/s
+/// disk I/O), and exports snapshots asynchronously on the background `cliprs-muxer` thread
+/// inside [`ClipExporter`].
+pub struct RecordingPipeline {
+    config: AppConfig,
+    ring_buffer: Arc<ReplayRingBuffer>,
+    exporter: Arc<ClipExporter>,
+    running: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+    keyframe_requested: Arc<AtomicBool>,
+    metrics: Arc<Mutex<SharedPipelineMetrics>>,
+    filename_counters: Mutex<HashMap<String, u32>>,
+    game_in_focus: bool,
+    target_game_pid: Option<u32>,
+    audio_engine: Arc<Mutex<Option<MultiTrackAudioEngine>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl RecordingPipeline {
+    /// Construct a new idle recording pipeline from validated configuration.
+    ///
+    /// Allocates only in-memory ring buffer state and spawns the idle `cliprs-muxer` worker
+    /// thread; performs zero disk I/O.
+    pub fn new(config: AppConfig) -> Result<Self> {
+        config.validate()?;
+        let ring_buffer = Arc::new(ReplayRingBuffer::new(config.buffer.clone()));
+        let exporter = Arc::new(ClipExporter::new()?);
+
+        Ok(Self {
+            config,
+            ring_buffer,
+            exporter,
+            running: Arc::new(AtomicBool::new(false)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            metrics: Arc::new(Mutex::new(SharedPipelineMetrics::default())),
+            filename_counters: Mutex::new(HashMap::new()),
+            game_in_focus: false,
+            target_game_pid: None,
+            audio_engine: Arc::new(Mutex::new(None)),
+            worker: None,
+        })
+    }
+
+    fn any_audio_track_enabled(&self) -> bool {
+        self.config.audio.game_system.enabled
+            || self.config.audio.microphone.enabled
+            || self.config.audio.voice_chat.enabled
+    }
+
+    pub fn waiting_for_game(&self) -> bool {
+        self.config.games_only() && !self.game_in_focus && !self.config.uses_portal()
+    }
+
+    pub fn update_game(
+        &mut self,
+        event: crate::autodetect::AutoDetectEvent,
+        paused: bool,
+    ) -> Result<()> {
+        use crate::autodetect::AutoDetectEvent::*;
+        let game = match event {
+            GameStarted(win) | GameChanged { current: win, .. } => Some(win),
+            GameStopped(_) => None,
+        };
+        self.game_in_focus = game.is_some();
+        if self.config.games_only() {
+            // Freeze the last replay so Save still works after switching to Cliprs.
+            if self.waiting_for_game() {
+                self.set_target_game_pid(None);
+                let result = self.stop();
+                let mut metrics = self.metrics.lock();
+                if metrics.capture_fallback_reason.is_some() {
+                    self.ring_buffer.clear();
+                    *metrics = SharedPipelineMetrics::default();
+                }
+                return result;
+            }
+            // A new foreground session must never inherit another game's frames or audio.
+            let stopped = self.stop();
+            self.ring_buffer.clear();
+            *self.metrics.lock() = SharedPipelineMetrics::default();
+            stopped?;
+        }
+        self.set_target_game_pid(game.as_ref().map(|win| win.pid).filter(|pid| *pid != 0));
+        self.set_active_game_tag(game.map(|win| win.game_tag));
+        if !paused && !self.is_running() {
+            self.start()?;
+        }
+        Ok(())
+    }
+
+    /// Start live capture, video encoding, and enabled multi-track audio capture synchronized
+    /// on one [`SharedMediaClock`] into the in-memory ring buffer.
+    ///
+    /// Clears any stale GOPs left in the ring buffer from a prior session (post-stop saves
+    /// remain available until the next `start()` call). Capture and encoder setup runs on the
+    /// dedicated `cliprs-pipeline` thread (keeping Windows WinRT/COM/Media Foundation thread
+    /// affinity clean) and reports startup success or failure synchronously before returning.
+    pub fn start(&mut self) -> Result<()> {
+        if self.waiting_for_game() {
+            return Ok(());
+        }
+        if self.worker.is_some() {
+            if self.is_running() {
+                return Err(ClipError::Capture(
+                    "recording pipeline is already running".to_string(),
+                ));
+            }
+            // Worker already exited (e.g., locked game window closed); reap it before restarting.
+            if let Some(exited) = self.worker.take() {
+                let _ = exited.join();
+            }
+        }
+        if let Some(mut old_audio) = self.audio_engine.lock().take() {
+            let _ = old_audio.stop();
+        }
+
+        self.ring_buffer.clear();
+        self.stop_requested.store(false, Ordering::SeqCst);
+        self.keyframe_requested.store(true, Ordering::SeqCst);
+        {
+            let mut m = self.metrics.lock();
+            let saved_game_tag = m.active_game_tag.take();
+            *m = SharedPipelineMetrics {
+                active_game_tag: saved_game_tag,
+                ..SharedPipelineMetrics::default()
+            };
+        }
+
+        let shared_clock = SharedMediaClock::now();
+        let (init_tx, init_rx) = bounded::<Result<()>>(1);
+        let mut config = self.config.clone();
+        if config.uses_portal() {
+            config.capture.target = if config.clip_everything {
+                CaptureTarget::PrimaryMonitor
+            } else {
+                CaptureTarget::AutoGame
+            };
+        }
+        // Encode once at the storage rate. Saving only muxes the existing packets.
+        config.encoder.bitrate_kbps = self.config.video_bitrate_kbps();
+        let ring_buffer = Arc::clone(&self.ring_buffer);
+        let running = Arc::clone(&self.running);
+        let stop_requested = Arc::clone(&self.stop_requested);
+        let keyframe_requested = Arc::clone(&self.keyframe_requested);
+        let metrics = Arc::clone(&self.metrics);
+        let audio_engine = Arc::clone(&self.audio_engine);
+        let video_clock = shared_clock.clone();
+
+        let handle = thread::Builder::new()
+            .name("cliprs-pipeline".to_string())
+            .spawn(move || {
+                run_pipeline_worker(
+                    config,
+                    video_clock,
+                    ring_buffer,
+                    running,
+                    stop_requested,
+                    keyframe_requested,
+                    metrics,
+                    audio_engine,
+                    init_tx,
+                );
+            })
+            .map_err(|err| {
+                ClipError::Capture(format!("failed to spawn cliprs-pipeline thread: {err}"))
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {
+                self.worker = Some(handle);
+            }
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = handle.join();
+                return Err(ClipError::Capture(
+                    "cliprs-pipeline thread exited unexpectedly during startup".to_string(),
+                ));
+            }
+        }
+
+        // A failed display capture must never pair a placeholder video with a live microphone.
+        if !self.config.uses_portal()
+            && self.any_audio_track_enabled()
+            && self.metrics.lock().capture_fallback_reason.is_none()
+        {
+            start_audio(
+                &self.config,
+                self.target_game_pid,
+                &shared_clock,
+                &self.ring_buffer,
+                &self.metrics,
+                &self.running,
+                &self.audio_engine,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Stop live capture and audio engines, flush buffered encoder packets into the ring
+    /// buffer, and join all worker threads cleanly.
+    pub fn stop(&mut self) -> Result<()> {
+        // Signal video worker first so video and audio engines flush/join concurrently.
+        self.stop_requested.store(true, Ordering::SeqCst);
+        if let Some(mut audio) = self.audio_engine.lock().take() {
+            if let Err(err) = audio.stop() {
+                tracing::warn!(error = %err, "error stopping multi-track audio engine");
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            handle.join().map_err(|_| {
+                ClipError::Capture("cliprs-pipeline worker thread panicked".to_string())
+            })?;
+        }
+        self.running.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Returns `true` while the capture/encode worker thread is actively running.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Return the active [`AppConfig`].
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Clone a shared handle to the underlying [`ReplayRingBuffer`] so independent audio
+    /// encoder threads (Phase 2) can ingest synchronized [`EncodedAudioPacket`]s directly.
+    pub fn ring_buffer(&self) -> Arc<ReplayRingBuffer> {
+        Arc::clone(&self.ring_buffer)
+    }
+
+    /// Push an encoded audio packet directly into the shared replay ring buffer.
+    pub fn push_audio_packet(&self, packet: EncodedAudioPacket) -> PushOutcome {
+        let outcome = self.ring_buffer.push_audio(packet);
+        let retained = self.ring_buffer.stats().retained_bytes;
+        let mut m = self.metrics.lock();
+        m.audio_packets_encoded = m.audio_packets_encoded.saturating_add(1);
+        if retained > m.peak_buffer_bytes {
+            m.peak_buffer_bytes = retained;
+        }
+        outcome
+    }
+
+    /// Live-toggle mute for an audio track without restarting capture.
+    pub fn set_track_muted(&mut self, kind: AudioTrackKind, muted: bool) {
+        match kind {
+            AudioTrackKind::GameSystem => self.config.audio.game_system.muted = muted,
+            AudioTrackKind::Microphone => self.config.audio.microphone.muted = muted,
+            AudioTrackKind::VoiceChat => self.config.audio.voice_chat.muted = muted,
+        }
+        if let Some(ref audio) = *self.audio_engine.lock() {
+            audio.set_track_muted(kind, muted);
+        }
+    }
+
+    /// Live-update gain in dB (clamped to `-60.0..=24.0`) for an audio track.
+    pub fn set_track_gain(&mut self, kind: AudioTrackKind, gain_db: f32) {
+        if !gain_db.is_finite() {
+            return;
+        }
+        let clamped = gain_db.clamp(-60.0, 24.0);
+        match kind {
+            AudioTrackKind::GameSystem => self.config.audio.game_system.gain_db = clamped,
+            AudioTrackKind::Microphone => self.config.audio.microphone.gain_db = clamped,
+            AudioTrackKind::VoiceChat => self.config.audio.voice_chat.gain_db = clamped,
+        }
+        if let Some(ref audio) = *self.audio_engine.lock() {
+            audio.set_track_gain_db(kind, clamped);
+        }
+    }
+
+    /// Live-toggle pure-Rust RNNoise noise suppression on the microphone track.
+    pub fn set_mic_rnnoise(&mut self, enabled: bool) {
+        self.config.audio.microphone.noise_suppression = enabled;
+        if let Some(ref audio) = *self.audio_engine.lock() {
+            audio.set_track_noise_suppression(AudioTrackKind::Microphone, enabled);
+        }
+    }
+
+    /// Set the active game PID used on Windows when `config.audio.game_only_loopback == true`.
+    pub fn set_target_game_pid(&mut self, pid: Option<u32>) {
+        self.target_game_pid = pid;
+    }
+
+    /// Request an IDR keyframe from the active video encoder on the next captured frame.
+    pub fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Update the active game/application tag used for clip filenames and metadata.
+    pub fn set_active_game_tag(&self, tag: Option<String>) {
+        self.metrics.lock().active_game_tag = tag;
+    }
+
+    /// Update the configured [`CaptureTarget`] without immediately starting or stopping capture.
+    pub fn set_capture_target(&mut self, target: CaptureTarget) {
+        self.config.capture.target = target;
+    }
+
+    /// Switch the active [`CaptureTarget`], cleanly restarting capture when currently running
+    /// so Windows WGC re-attaches immediately to the new window or monitor.
+    pub fn switch_capture_target(&mut self, target: CaptureTarget) -> Result<()> {
+        let was_running = self.is_running();
+        if self.config.capture.target == target && was_running {
+            return Ok(());
+        }
+        self.config.capture.target = target;
+        if self.worker.is_some() {
+            self.stop()?;
+        }
+        if was_running {
+            self.start()?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot live pipeline and ring buffer metrics without blocking capture.
+    pub fn stats(&self) -> PipelineStats {
+        let buffer = self.ring_buffer.stats();
+        let m = self.metrics.lock();
+        PipelineStats {
+            waiting_for_game: self.waiting_for_game(),
+            is_running: self.running.load(Ordering::Acquire),
+            capture_backend: m.capture_backend.clone(),
+            capture_fallback_reason: m.capture_fallback_reason.clone(),
+            encoder_backend: m.encoder_backend.clone(),
+            encoder_is_hardware: m.encoder_is_hardware,
+            captured_frames: m.captured_frames,
+            encoded_packets: m.encoded_packets,
+            keyframes_encoded: m.keyframes_encoded,
+            audio_packets_encoded: m.audio_packets_encoded,
+            active_audio_tracks: m.active_audio_tracks.clone(),
+            peak_buffer_bytes: m.peak_buffer_bytes.max(buffer.retained_bytes),
+            current_target_name: m.effective_target_name(),
+            last_error: m.last_error.clone(),
+            buffer,
+        }
+    }
+
+    /// Take a non-blocking keyframe-aligned snapshot from the in-memory ring buffer and
+    /// dispatch it asynchronously to the `cliprs-muxer` thread for `.mp4` export.
+    ///
+    /// Pass `duration_secs: None` to save the configured `config.buffer.duration_secs` window.
+    pub fn save_clip_async(
+        &self,
+        output_path: PathBuf,
+        duration_secs: Option<u32>,
+    ) -> Result<Receiver<Result<ExportReport>>> {
+        let game_tag = {
+            let metrics = self.metrics.lock();
+            if let Some(reason) = &metrics.capture_fallback_reason {
+                return Err(ClipError::Capture(reason.clone()));
+            }
+            if self.waiting_for_game() && self.ring_buffer.stats().retained_bytes == 0 {
+                return Err(ClipError::Capture(
+                    "Waiting for a game. To record the desktop, select Clip everything in General."
+                        .into(),
+                ));
+            }
+            metrics.effective_target_name()
+        };
+        let snapshot = self
+            .ring_buffer
+            .snapshot_with_tag(duration_secs, game_tag)?;
+        self.exporter.export_async(snapshot, output_path)
+    }
+
+    /// Save the last `duration_secs` (or configured default window) to an auto-named `.mp4`
+    /// file inside `config.output_dir`.
+    pub fn save_clip_to_output_dir(
+        &self,
+        duration_secs: Option<u32>,
+    ) -> Result<(PathBuf, Receiver<Result<ExportReport>>)> {
+        let game_tag = self.metrics.lock().effective_target_name();
+        let output_path = self.generate_clip_path(game_tag.as_deref());
+        let rx = self.save_clip_async(output_path.clone(), duration_secs)?;
+        Ok((output_path, rx))
+    }
+
+    /// Build a unique, timestamped clip output path inside `config.output_dir`.
+    ///
+    /// Prevents same-second rapid-save collisions (both in-memory for concurrent async exports
+    /// and against existing `.mp4` / in-flight `.mp4.part` files on disk) by appending `-2`,
+    /// `-3`, ... whenever needed.
+    pub fn generate_clip_path(&self, game_tag: Option<&str>) -> PathBuf {
+        let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        self.generate_clip_path_with_stamp(&stamp, game_tag)
+    }
+
+    fn generate_clip_path_with_stamp(&self, stamp: &str, game_tag: Option<&str>) -> PathBuf {
+        let sanitized = game_tag
+            .map(sanitize_tag_for_filename)
+            .filter(|s| !s.is_empty());
+
+        let base_stem = match sanitized {
+            Some(tag) => format!("{stamp}_{tag}"),
+            None => format!("{stamp}_cliprs"),
+        };
+
+        let mut counters = self.filename_counters.lock();
+        // Bound map memory in long-running sessions by pruning older timestamp keys once
+        // the map grows beyond a handful of recent stems.
+        if counters.len() > 64 {
+            counters.retain(|k, _| k.starts_with(stamp));
+        }
+
+        let mut seq = counters.get(&base_stem).copied().unwrap_or(0);
+        loop {
+            seq = seq.saturating_add(1);
+            let filename = if seq == 1 {
+                format!("{base_stem}.mp4")
+            } else {
+                format!("{base_stem}-{seq}.mp4")
+            };
+            let candidate = self.config.output_dir.join(&filename);
+            let part_candidate = self.config.output_dir.join(format!("{filename}.part"));
+            if !candidate.exists() && !part_candidate.exists() {
+                counters.insert(base_stem, seq);
+                return candidate;
+            }
+        }
+    }
+}
+
+impl Drop for RecordingPipeline {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn start_audio(
+    config: &AppConfig,
+    target_game_pid: Option<u32>,
+    shared_clock: &SharedMediaClock,
+    ring_buffer: &Arc<ReplayRingBuffer>,
+    metrics: &Arc<Mutex<SharedPipelineMetrics>>,
+    running: &AtomicBool,
+    audio_engine: &Mutex<Option<MultiTrackAudioEngine>>,
+) {
+    let mut audio_opts = AudioEngineOptions::new(config.audio.clone(), shared_clock.clone());
+    audio_opts.target_game_pid = target_game_pid;
+    audio_opts.force_synthetic = config.capture.target == CaptureTarget::TestPattern;
+
+    let audio_ring = Arc::clone(ring_buffer);
+    let audio_metrics = Arc::clone(metrics);
+    let callback = Arc::new(move |packet: EncodedAudioPacket| {
+        audio_ring.push_audio(packet);
+        let retained = audio_ring.stats().retained_bytes;
+        let mut m = audio_metrics.lock();
+        m.audio_packets_encoded = m.audio_packets_encoded.saturating_add(1);
+        if retained > m.peak_buffer_bytes {
+            m.peak_buffer_bytes = retained;
+        }
+    });
+
+    match MultiTrackAudioEngine::start_with_options(audio_opts, Some(callback)) {
+        Ok(mut engine) => {
+            if !running.load(Ordering::SeqCst) {
+                // Video worker already exited during audio startup; do not orphan audio.
+                let _ = engine.stop();
+            } else {
+                let tracks = engine.active_tracks();
+                metrics.lock().active_audio_tracks = tracks;
+                *audio_engine.lock() = Some(engine);
+                // Re-check with SeqCst after publishing so a concurrent worker exit cannot miss it.
+                if !running.load(Ordering::SeqCst) {
+                    if let Some(mut late) = audio_engine.lock().take() {
+                        let _ = late.stop();
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "multi-track audio engine failed to start; continuing video-only recording"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline_worker(
+    config: AppConfig,
+    shared_clock: SharedMediaClock,
+    ring_buffer: Arc<ReplayRingBuffer>,
+    running: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+    keyframe_requested: Arc<AtomicBool>,
+    metrics: Arc<Mutex<SharedPipelineMetrics>>,
+    audio_engine: Arc<Mutex<Option<MultiTrackAudioEngine>>>,
+    init_tx: crossbeam_channel::Sender<Result<()>>,
+) {
+    let mut capture_ctx = match create_capture_context(&config.capture) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    let shared_device = capture_ctx.d3d11_device();
+    #[cfg(not(target_os = "windows"))]
+    let shared_device = None;
+
+    let mut encoder = match create_video_encoder_with_preset(
+        &config.encoder,
+        config.capture.resolution,
+        shared_device,
+    ) {
+        Ok(enc) => enc,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+
+    if let Err(err) = capture_ctx.start(&config.capture) {
+        let _ = init_tx.send(Err(err));
+        return;
+    }
+
+    {
+        let mut m = metrics.lock();
+        m.capture_backend = capture_ctx.name().to_string();
+        m.capture_fallback_reason = capture_ctx.fallback_reason().map(str::to_owned);
+        m.encoder_backend = encoder.name().to_string();
+        m.encoder_is_hardware = encoder.is_hardware();
+        m.capture_target_name = capture_ctx.current_target_name();
+    }
+
+    running.store(true, Ordering::Release);
+    let _ = init_tx.send(Ok(()));
+
+    tracing::info!(
+        capture = capture_ctx.name(),
+        encoder = encoder.name(),
+        fps = config.capture.fps,
+        bitrate_kbps = config.encoder.bitrate_kbps,
+        window_secs = config.buffer.duration_secs,
+        "cliprs recording pipeline started"
+    );
+
+    let poll_timeout = Duration::from_millis(50);
+    let mut encoder_initialized = false;
+    let mut video_clock_offset_us: Option<i64> = None;
+
+    while !stop_requested.load(Ordering::Acquire) {
+        let mut frame = match capture_ctx.next_frame(poll_timeout) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::error!(error = %err, "capture backend returned error; stopping pipeline");
+                metrics.lock().last_error = Some(err.to_string());
+                break;
+            }
+        };
+
+        // Anchor the video backend's capture clock onto the shared A/V monotonic timeline on
+        // the first frame while preserving the capture source's exact frame-to-frame cadence.
+        let offset = *video_clock_offset_us
+            .get_or_insert_with(|| shared_clock.now_us().saturating_sub(frame.timestamp_us));
+        frame.timestamp_us = frame.timestamp_us.saturating_add(offset).max(0);
+
+        if !encoder_initialized {
+            if let Err(err) = encoder.init(
+                frame.width,
+                frame.height,
+                config.capture.fps,
+                &config.encoder,
+            ) {
+                tracing::error!(
+                    error = %err,
+                    width = frame.width,
+                    height = frame.height,
+                    "failed to initialize video encoder; stopping pipeline"
+                );
+                metrics.lock().last_error = Some(err.to_string());
+                break;
+            }
+            // Portal denial or cancellation must never activate a microphone.
+            if config.uses_portal()
+                && !stop_requested.load(Ordering::Acquire)
+                && (config.audio.game_system.enabled || config.audio.microphone.enabled)
+            {
+                start_audio(
+                    &config,
+                    None,
+                    &shared_clock,
+                    &ring_buffer,
+                    &metrics,
+                    &running,
+                    &audio_engine,
+                );
+            }
+            encoder_initialized = true;
+            let mut m = metrics.lock();
+            m.encoder_backend = encoder.name().to_string();
+            m.encoder_is_hardware = encoder.is_hardware();
+            tracing::info!(
+                encoder = encoder.name(),
+                hardware = encoder.is_hardware(),
+                width = frame.width,
+                height = frame.height,
+                fps = config.capture.fps,
+                "video encoder initialized"
+            );
+        }
+
+        if keyframe_requested.swap(false, Ordering::AcqRel) {
+            if let Err(err) = encoder.request_keyframe() {
+                tracing::warn!(error = %err, "failed to request forced keyframe");
+            }
+        }
+
+        let target_name = capture_ctx.current_target_name();
+        {
+            let mut m = metrics.lock();
+            m.captured_frames = m.captured_frames.saturating_add(1);
+            if target_name.is_some() {
+                m.capture_target_name = target_name;
+            }
+        }
+
+        match encoder.encode(&frame) {
+            Ok(packets) => {
+                ingest_video_packets(&ring_buffer, &metrics, packets);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "video encoder returned error; stopping pipeline");
+                metrics.lock().last_error = Some(err.to_string());
+                break;
+            }
+        }
+    }
+
+    if encoder_initialized {
+        match encoder.flush() {
+            Ok(packets) => ingest_video_packets(&ring_buffer, &metrics, packets),
+            Err(err) => {
+                tracing::warn!(error = %err, "error flushing video encoder on shutdown");
+            }
+        }
+    }
+
+    if let Err(err) = capture_ctx.stop() {
+        tracing::warn!(error = %err, "error stopping capture backend");
+    }
+
+    running.store(false, Ordering::SeqCst);
+    // Stop any attached multi-track audio engine when the video worker exits unexpectedly
+    // so audio threads never keep running orphaned in the background.
+    if let Some(mut audio) = audio_engine.lock().take() {
+        if let Err(err) = audio.stop() {
+            tracing::warn!(error = %err, "error stopping audio engine on video worker exit");
+        }
+    }
+    tracing::info!("cliprs recording pipeline stopped");
+}
+
+fn ingest_video_packets(
+    ring_buffer: &ReplayRingBuffer,
+    metrics: &Mutex<SharedPipelineMetrics>,
+    packets: Vec<EncodedVideoPacket>,
+) {
+    if packets.is_empty() {
+        return;
+    }
+
+    let mut packet_count = 0u64;
+    let mut keyframe_count = 0u64;
+
+    for packet in packets {
+        if packet.is_keyframe {
+            keyframe_count = keyframe_count.saturating_add(1);
+        }
+        ring_buffer.push_video(packet);
+        packet_count = packet_count.saturating_add(1);
+    }
+
+    let retained_bytes = ring_buffer.stats().retained_bytes;
+    let mut m = metrics.lock();
+    m.encoded_packets = m.encoded_packets.saturating_add(packet_count);
+    m.keyframes_encoded = m.keyframes_encoded.saturating_add(keyframe_count);
+    if retained_bytes > m.peak_buffer_bytes {
+        m.peak_buffer_bytes = retained_bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cliprs_common::{CaptureTarget, ResolutionPreset, VideoCodec};
+    use tempfile::tempdir;
+
+    #[test]
+    fn game_mode_blocks_start_and_recovery_while_idle_and_respects_pause() {
+        use crate::autodetect::AutoDetectEvent::*;
+        let mut pipeline = RecordingPipeline::new(AppConfig::default()).unwrap();
+        let game = cliprs_capture::CapturedWindowInfo {
+            hwnd: 0,
+            pid: 123,
+            title: "Sample".into(),
+            class_name: String::new(),
+            process_name: "Sample".into(),
+            game_tag: "Sample".into(),
+            rect: Default::default(),
+            is_fullscreen: false,
+            is_borderless: false,
+            is_allowlisted: true,
+        };
+        pipeline.start().unwrap();
+        assert!(pipeline.stats().waiting_for_game);
+        assert!(pipeline.worker.is_none());
+        assert!(pipeline.save_clip_to_output_dir(None).is_err());
+        pipeline
+            .update_game(GameStarted(game.clone()), true)
+            .unwrap();
+        assert!(!pipeline.waiting_for_game());
+        assert!(pipeline.worker.is_none());
+        pipeline.update_game(GameStopped(game), false).unwrap();
+        pipeline.start().unwrap();
+        assert!(pipeline.waiting_for_game());
+        assert!(pipeline.worker.is_none());
+        assert!(pipeline.audio_engine.lock().is_none());
+        let always = RecordingPipeline::new(AppConfig {
+            clip_everything: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!always.waiting_for_game());
+    }
+
+    #[test]
+    fn automatic_fallback_cannot_be_exported() {
+        let pipeline = RecordingPipeline::new(AppConfig::default()).unwrap();
+        pipeline.metrics.lock().capture_fallback_reason = Some("No screen access".into());
+        assert!(
+            matches!(pipeline.save_clip_to_output_dir(None),Err(ClipError::Capture(reason)) if reason=="No screen access")
+        );
+    }
+
+    #[test]
+    fn generate_clip_path_sanitizes_game_tag() {
+        let cfg = AppConfig {
+            output_dir: PathBuf::from("/tmp/cliprs-unit-test"),
+            ..AppConfig::default()
+        };
+        let pipeline = RecordingPipeline::new(cfg).expect("create pipeline");
+
+        let tagged = pipeline.generate_clip_path(Some("Counter-Strike 2: Match/Demo"));
+        let name = tagged
+            .file_name()
+            .expect("filename")
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.ends_with(".mp4"));
+        assert!(!name.contains('/'));
+        assert!(!name.contains(':'));
+        assert!(name.contains("Counter-Strike"));
+
+        let untagged = pipeline.generate_clip_path(None);
+        let fallback_name = untagged
+            .file_name()
+            .expect("filename")
+            .to_string_lossy()
+            .into_owned();
+        assert!(fallback_name.ends_with("_cliprs.mp4"));
+    }
+
+    #[test]
+    fn generate_clip_path_disambiguates_same_second_and_existing_files() {
+        let dir = tempdir().expect("create tempdir");
+        let cfg = AppConfig {
+            output_dir: dir.path().to_path_buf(),
+            ..AppConfig::default()
+        };
+        let pipeline = RecordingPipeline::new(cfg).expect("create pipeline");
+
+        // Pre-create an existing .mp4 and an in-flight .mp4.part for -2 on disk.
+        std::fs::write(dir.path().join("2026-12-15_22-00-00_Valorant.mp4"), b"old")
+            .expect("write existing mp4");
+        std::fs::write(
+            dir.path().join("2026-12-15_22-00-00_Valorant-2.mp4.part"),
+            b"part",
+        )
+        .expect("write existing part");
+
+        let p1 = pipeline.generate_clip_path_with_stamp("2026-12-15_22-00-00", Some("Valorant"));
+        let p2 = pipeline.generate_clip_path_with_stamp("2026-12-15_22-00-00", Some("Valorant"));
+        let p3 = pipeline.generate_clip_path_with_stamp("2026-12-15_22-00-00", Some("Valorant"));
+
+        assert_eq!(
+            p1.file_name().unwrap().to_string_lossy(),
+            "2026-12-15_22-00-00_Valorant-3.mp4"
+        );
+        assert_eq!(
+            p2.file_name().unwrap().to_string_lossy(),
+            "2026-12-15_22-00-00_Valorant-4.mp4"
+        );
+        assert_eq!(
+            p3.file_name().unwrap().to_string_lossy(),
+            "2026-12-15_22-00-00_Valorant-5.mp4"
+        );
+    }
+
+    #[test]
+    fn pipeline_restart_clears_stale_ring_buffer_gops() {
+        let dir = tempdir().expect("create tempdir");
+        let post_stop_path = dir.path().join("post_stop.mp4");
+
+        let mut cfg = AppConfig::default();
+        cfg.capture.target = CaptureTarget::TestPattern;
+        cfg.capture.fps = 30;
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 320,
+            height: 180,
+        };
+        cfg.encoder.codec = VideoCodec::H264;
+        cfg.encoder.bitrate_kbps = 2_000;
+        cfg.encoder.keyframe_interval_secs = 1;
+        cfg.buffer.duration_secs = 5;
+        cfg.buffer.max_memory_mb = 32;
+        cfg.output_dir = dir.path().to_path_buf();
+
+        let mut pipeline = RecordingPipeline::new(cfg).expect("new pipeline");
+
+        // Session 1: buffer briefly and stop; confirm post-stop save still works.
+        pipeline.start().expect("start session 1");
+        thread::sleep(Duration::from_millis(1200));
+        pipeline.stop().expect("stop session 1");
+        assert!(pipeline.stats().buffer.gop_count >= 1);
+
+        let rx = pipeline
+            .save_clip_async(post_stop_path.clone(), Some(5))
+            .expect("post-stop save should still succeed");
+        let report = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("receive post-stop report")
+            .expect("post-stop export ok");
+        assert!(post_stop_path.is_file());
+        assert!(report.mux_stats.video_samples > 0);
+
+        // Session 2: restart clears stale GOPs so timestamps begin cleanly with zero clamping.
+        pipeline.start().expect("start session 2");
+        thread::sleep(Duration::from_millis(1200));
+        pipeline.stop().expect("stop session 2");
+
+        let s2 = pipeline.stats();
+        assert!(s2.buffer.gop_count >= 1);
+        assert_eq!(
+            s2.buffer.non_monotonic_video_packets, 0,
+            "restarted session must not splice onto stale GOPs from session 1"
+        );
+        assert!(s2.last_error.is_none());
+    }
+
+    #[test]
+    fn pipeline_start_recovers_after_unexpected_worker_exit() {
+        let dir = tempdir().expect("create tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.capture.target = CaptureTarget::TestPattern;
+        cfg.capture.fps = 30;
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 320,
+            height: 180,
+        };
+        cfg.buffer.duration_secs = 5;
+        cfg.output_dir = dir.path().to_path_buf();
+
+        let mut pipeline = RecordingPipeline::new(cfg).expect("new pipeline");
+
+        // Simulate a capture worker that exited on its own (e.g., locked game HWND closed)
+        // leaving `worker = Some(finished_handle)` while `running == false`.
+        pipeline.running.store(false, Ordering::SeqCst);
+        pipeline.worker = Some(thread::spawn(|| {}));
+        // Give the dummy thread a moment to finish cleanly.
+        thread::sleep(Duration::from_millis(20));
+
+        // `start()` must reap the exited handle and recover cleanly without returning an error.
+        pipeline
+            .start()
+            .expect("start must recover after exited worker handle");
+        assert!(pipeline.is_running());
+        thread::sleep(Duration::from_millis(400));
+        assert!(pipeline.stats().captured_frames > 0);
+        pipeline.stop().expect("stop recovered pipeline");
+        assert!(!pipeline.is_running());
+    }
+
+    #[test]
+    fn pipeline_buffers_in_memory_and_exports_playable_mp4() {
+        let dir = tempdir().expect("create tempdir");
+        let out_path = dir.path().join("pipeline_test.mp4");
+
+        let mut cfg = AppConfig::default();
+        cfg.capture.target = CaptureTarget::TestPattern;
+        cfg.capture.fps = 30;
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 320,
+            height: 180,
+        };
+        cfg.encoder.codec = VideoCodec::H264;
+        cfg.encoder.bitrate_kbps = 2_000;
+        cfg.encoder.keyframe_interval_secs = 1;
+        cfg.buffer.duration_secs = 5;
+        cfg.buffer.max_memory_mb = 32;
+        cfg.output_dir = dir.path().to_path_buf();
+
+        let mut pipeline = RecordingPipeline::new(cfg).expect("new pipeline");
+        pipeline.start().expect("start pipeline");
+        assert!(pipeline.is_running());
+
+        // Buffer for ~2.5 seconds; verify strictly zero disk writes to out_path while running.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                !out_path.exists(),
+                "output file must not exist during in-memory buffering"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let live_stats = pipeline.stats();
+        assert!(live_stats.captured_frames >= 30);
+        assert!(live_stats.buffer.gop_count >= 1);
+        assert!(live_stats.peak_buffer_bytes > 0);
+        assert!(live_stats.last_error.is_none());
+        assert!(live_stats.audio_packets_encoded > 0);
+        assert!(live_stats
+            .active_audio_tracks
+            .contains(&AudioTrackKind::GameSystem));
+        assert!(live_stats
+            .active_audio_tracks
+            .contains(&AudioTrackKind::Microphone));
+
+        // Exercise live audio controls while recording without stalling.
+        pipeline.set_track_muted(AudioTrackKind::Microphone, true);
+        pipeline.set_track_gain(AudioTrackKind::GameSystem, -3.0);
+        pipeline.set_mic_rnnoise(false);
+
+        let rx = pipeline
+            .save_clip_async(out_path.clone(), Some(5))
+            .expect("dispatch async clip save");
+        let report = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("receive export report")
+            .expect("export should succeed");
+
+        pipeline.stop().expect("stop pipeline");
+        assert!(!pipeline.is_running());
+
+        assert!(out_path.is_file());
+        assert!(report.mux_stats.bytes_written > 0);
+        assert!(report.mux_stats.video_samples >= 15);
+        assert!(report.mux_stats.video_keyframes >= 1);
+        assert!(report.mux_stats.audio_tracks >= 2);
+        assert!(report.mux_stats.audio_samples > 0);
+    }
+
+    #[test]
+    fn active_game_tag_persists_across_captured_frames_and_tags_saved_clip() {
+        let dir = tempdir().expect("create tempdir");
+        let mut cfg = AppConfig::default();
+        cfg.capture.target = CaptureTarget::TestPattern;
+        cfg.capture.fps = 30;
+        cfg.capture.resolution = ResolutionPreset::Custom {
+            width: 320,
+            height: 180,
+        };
+        cfg.encoder.keyframe_interval_secs = 1;
+        cfg.buffer.duration_secs = 5;
+        cfg.output_dir = dir.path().to_path_buf();
+        cfg.auto_compress = true;
+
+        let mut pipeline = RecordingPipeline::new(cfg).expect("new pipeline");
+        pipeline.start().expect("start pipeline");
+        pipeline.set_active_game_tag(Some("Roblox".to_string()));
+
+        // Wait for actual encoder output, including under parallel test load.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (pipeline.stats().captured_frames < 10 || pipeline.stats().buffer.gop_count == 0)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(30));
+        }
+        let stats = pipeline.stats();
+        assert!(stats.captured_frames >= 10);
+        assert_eq!(stats.current_target_name.as_deref(), Some("Roblox"));
+        assert!(stats.capture_fallback_reason.is_none());
+
+        let (path, rx) = pipeline
+            .save_clip_to_output_dir(Some(5))
+            .expect("save clip to output dir");
+        let report = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("receive export report")
+            .expect("export ok");
+
+        pipeline.stop().expect("stop pipeline");
+        assert!(path.is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let filename = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            filename.contains("Roblox"),
+            "expected saved filename to contain 'Roblox', got {filename}"
+        );
+        assert_eq!(report.metadata.game_tag.as_deref(), Some("Roblox"));
+    }
+}

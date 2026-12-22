@@ -1,0 +1,26 @@
+# Standalone cargo-dist configuration for native desktop releases of `cliprs` v0.3.0.
+# See: https://opensource.axo.dev/cargo-dist/book/
+
+[workspace]
+members = ["cargo:."]
+
+[dist]
+# The preferred cargo-dist version to use in CI
+cargo-dist-version = "0.28.0"
+# CI backend used to drive releases (customized in .github/workflows/release.yml)
+ci = "github"
+# Native installers generated alongside standalone archives
+installers = ["powershell", "msi"]
+# Supported desktop release targets (Windows x86_64 MSVC + macOS Apple Silicon)
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+# Publish native executables, DMG, zip archives & checksums directly to GitHub Releases
+hosting = "github"
+# Generate SHA-256 checksums for every release artifact
+checksum = "sha256"
+# Use the workspace [profile.dist] (inherits release: thin LTO, stripped symbols)
+build-local-artifacts = true
+# Include license and user guide in release archives
+include = ["README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+# Keep release PR/announcement clean
+pr-run-mode = "plan"
+allow-dirty = ["ci"]

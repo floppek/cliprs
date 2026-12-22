@@ -1,0 +1,287 @@
+//! Background fullscreen / borderless game auto-detection watcher.
+//!
+//! Polls the foreground app, emitting only game transitions.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use cliprs_capture::{detect_active_game, CapturedWindowInfo};
+use cliprs_common::{ClipError, Result};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use parking_lot::Mutex;
+
+/// Default polling interval between foreground game checks.
+pub const DEFAULT_AUTODETECT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Default consecutive misses required before emitting [`AutoDetectEvent::GameStopped`]
+pub const DEFAULT_STOP_HYSTERESIS_POLLS: u32 = 1;
+
+/// State transition emitted by [`GameAutoDetector`] when the active game changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoDetectEvent {
+    /// A fullscreen, borderless-fullscreen, or allowlisted game window became active.
+    GameStarted(CapturedWindowInfo),
+    /// Focus switched directly from one detected game window to another.
+    GameChanged {
+        previous: CapturedWindowInfo,
+        current: CapturedWindowInfo,
+    },
+    /// Previously tracked game exited or remained unfocused past the hysteresis threshold.
+    GameStopped(CapturedWindowInfo),
+}
+
+/// Pure, deterministic state machine tracking active game transitions with hysteresis.
+#[derive(Debug, Clone)]
+pub struct GameDetectorState {
+    active: Option<CapturedWindowInfo>,
+    missing_polls: u32,
+    stop_hysteresis_polls: u32,
+}
+
+impl Default for GameDetectorState {
+    fn default() -> Self {
+        Self::new(DEFAULT_STOP_HYSTERESIS_POLLS)
+    }
+}
+
+impl GameDetectorState {
+    pub fn new(stop_hysteresis_polls: u32) -> Self {
+        Self {
+            active: None,
+            missing_polls: 0,
+            stop_hysteresis_polls: stop_hysteresis_polls.max(1),
+        }
+    }
+
+    /// Currently tracked active game window, if any.
+    pub fn active_game(&self) -> Option<&CapturedWindowInfo> {
+        self.active.as_ref()
+    }
+
+    /// Feed the latest foreground detection sample and return a transition event only when
+    /// the tracked game genuinely starts, changes, or stops.
+    pub fn update(&mut self, detected: Option<CapturedWindowInfo>) -> Option<AutoDetectEvent> {
+        match (self.active.clone(), detected) {
+            (None, None) => {
+                self.missing_polls = 0;
+                None
+            }
+            (None, Some(new_game)) => {
+                self.missing_polls = 0;
+                self.active = Some(new_game.clone());
+                Some(AutoDetectEvent::GameStarted(new_game))
+            }
+            (Some(prev), Some(curr)) => {
+                self.missing_polls = 0;
+                if is_same_game_instance(&prev, &curr) {
+                    // Refresh title/bounds silently without emitting a spurious switch event.
+                    self.active = Some(curr);
+                    None
+                } else {
+                    self.active = Some(curr.clone());
+                    Some(AutoDetectEvent::GameChanged {
+                        previous: prev,
+                        current: curr,
+                    })
+                }
+            }
+            (Some(prev), None) => {
+                self.missing_polls = self.missing_polls.saturating_add(1);
+                if self.missing_polls >= self.stop_hysteresis_polls {
+                    self.active = None;
+                    self.missing_polls = 0;
+                    Some(AutoDetectEvent::GameStopped(prev))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn is_same_game_instance(a: &CapturedWindowInfo, b: &CapturedWindowInfo) -> bool {
+    a.hwnd == b.hwnd && a.pid == b.pid && a.process_name.eq_ignore_ascii_case(&b.process_name)
+}
+
+/// Low-overhead background thread watching for active fullscreen/borderless games.
+pub struct GameAutoDetector {
+    stop_flag: Arc<AtomicBool>,
+    current: Arc<Mutex<Option<CapturedWindowInfo>>>,
+    rx: Receiver<AutoDetectEvent>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl GameAutoDetector {
+    /// Start polling `detect_active_game(allowlist)` on a background thread.
+    pub fn start(
+        allowlist: Vec<String>,
+        poll_interval: Duration,
+        stop_hysteresis_polls: u32,
+    ) -> Result<Self> {
+        let interval = poll_interval.max(Duration::from_millis(100));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let current = Arc::new(Mutex::new(None));
+        let (tx, rx) = unbounded::<AutoDetectEvent>();
+
+        let thread_stop = Arc::clone(&stop_flag);
+        let thread_current = Arc::clone(&current);
+
+        let handle = thread::Builder::new()
+            .name("cliprs-autodetect".to_string())
+            .spawn(move || {
+                run_autodetect_loop(
+                    allowlist,
+                    interval,
+                    stop_hysteresis_polls,
+                    thread_stop,
+                    thread_current,
+                    tx,
+                );
+            })
+            .map_err(|err| {
+                ClipError::Capture(format!("failed to spawn cliprs-autodetect thread: {err}"))
+            })?;
+
+        Ok(Self {
+            stop_flag,
+            current,
+            rx,
+            worker: Some(handle),
+        })
+    }
+
+    /// Borrow the event channel yielding game start/change/stop transitions.
+    pub fn receiver(&self) -> &Receiver<AutoDetectEvent> {
+        &self.rx
+    }
+
+    /// Poll the next [`AutoDetectEvent`] without blocking.
+    pub fn try_recv(&self) -> Option<AutoDetectEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Snapshot the currently detected active game, if any.
+    pub fn current_game(&self) -> Option<CapturedWindowInfo> {
+        self.current.lock().clone()
+    }
+
+    /// Stop the background polling thread cleanly.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GameAutoDetector {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_autodetect_loop(
+    allowlist: Vec<String>,
+    poll_interval: Duration,
+    stop_hysteresis_polls: u32,
+    stop_flag: Arc<AtomicBool>,
+    current: Arc<Mutex<Option<CapturedWindowInfo>>>,
+    tx: Sender<AutoDetectEvent>,
+) {
+    let mut state = GameDetectorState::new(stop_hysteresis_polls);
+    let sleep_slice = Duration::from_millis(50);
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let detected = detect_active_game(&allowlist);
+        if let Some(event) = state.update(detected) {
+            *current.lock() = state.active_game().cloned();
+            if tx.send(event).is_err() {
+                break;
+            }
+        } else {
+            *current.lock() = state.active_game().cloned();
+        }
+
+        let mut slept = Duration::ZERO;
+        while slept < poll_interval && !stop_flag.load(Ordering::Acquire) {
+            let step = sleep_slice.min(poll_interval.saturating_sub(slept));
+            thread::sleep(step);
+            slept += step;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cliprs_capture::WindowRect;
+
+    use super::*;
+
+    fn sample_game(hwnd: isize, pid: u32, exe: &str, tag: &str) -> CapturedWindowInfo {
+        CapturedWindowInfo {
+            hwnd,
+            pid,
+            title: tag.to_string(),
+            class_name: "UnrealWindow".to_string(),
+            process_name: exe.to_string(),
+            game_tag: tag.to_string(),
+            rect: WindowRect::from_size(0, 0, 1920, 1080),
+            is_fullscreen: true,
+            is_borderless: true,
+            is_allowlisted: false,
+        }
+    }
+
+    #[test]
+    fn state_machine_handles_start_steady_hysteresis_switch_and_stop() {
+        let mut state = GameDetectorState::new(2);
+        let valorant = sample_game(101, 4200, "VALORANT-Win64-Shipping.exe", "Valorant");
+        let cs2 = sample_game(202, 5300, "cs2.exe", "Counter-Strike 2");
+
+        // Idle -> idle emits nothing.
+        assert_eq!(state.update(None), None);
+        assert!(state.active_game().is_none());
+
+        // Idle -> GameA emits GameStarted.
+        assert_eq!(
+            state.update(Some(valorant.clone())),
+            Some(AutoDetectEvent::GameStarted(valorant.clone()))
+        );
+        assert_eq!(state.active_game(), Some(&valorant));
+
+        // Steady GameA emits nothing (no spam).
+        assert_eq!(state.update(Some(valorant.clone())), None);
+
+        // Single brief miss (Alt-Tab flash) does NOT trigger GameStopped.
+        assert_eq!(state.update(None), None);
+        assert_eq!(state.active_game(), Some(&valorant));
+
+        // Returning to GameA resets miss counter cleanly.
+        assert_eq!(state.update(Some(valorant.clone())), None);
+
+        // Switching directly to GameB emits GameChanged.
+        assert_eq!(
+            state.update(Some(cs2.clone())),
+            Some(AutoDetectEvent::GameChanged {
+                previous: valorant,
+                current: cs2.clone(),
+            })
+        );
+        assert_eq!(state.active_game(), Some(&cs2));
+
+        // Two consecutive misses exceed hysteresis -> GameStopped.
+        assert_eq!(state.update(None), None);
+        assert_eq!(state.update(None), Some(AutoDetectEvent::GameStopped(cs2)));
+        assert!(state.active_game().is_none());
+    }
+
+    #[test]
+    fn background_detector_starts_and_stops_cleanly() {
+        let mut detector =
+            GameAutoDetector::start(Vec::new(), Duration::from_millis(120), 2).expect("start");
+        thread::sleep(Duration::from_millis(60));
+        detector.stop();
+    }
+}

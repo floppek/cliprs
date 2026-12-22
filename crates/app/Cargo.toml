@@ -1,0 +1,58 @@
+[package]
+name = "cliprs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lightweight, zero-login native Rust game clipping and instant-replay recorder"
+keywords = ["game-capture", "clipper", "screen-recorder", "instant-replay", "wgc"]
+categories = ["multimedia::video", "games"]
+
+[dependencies]
+ab_glyph.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+cliprs-audio.workspace = true
+cliprs-buffer.workspace = true
+cliprs-capture.workspace = true
+cliprs-common.workspace = true
+cliprs-editor.workspace = true
+cliprs-encoder.workspace = true
+cpal.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+getrandom.workspace = true
+global-hotkey.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

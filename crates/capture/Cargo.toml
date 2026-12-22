@@ -1,0 +1,28 @@
+[package]
+name = "cliprs-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Screen and game window capture backends (Windows Graphics Capture + D3D11 and cross-platform test pattern)"
+
+[dependencies]
+bytes.workspace = true
+cliprs-common.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

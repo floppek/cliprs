@@ -1,0 +1,287 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release version label for dry-run packaging"
+        required: false
+        default: "v0.3.0-dev"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Package Windows x86_64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify tests before packaging
+        run: cargo test --workspace
+
+      - name: Build zero-terminal native GUI cliprs.exe (icon + version + PerMonitorV2 manifest)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p cliprs
+
+      - name: Package standalone EXE, portable ZIP, PowerShell installer, and SHA-256 checksums
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          if ($version -cnotmatch '^v[0-9]+[.][0-9]+[.][0-9]+([-+][A-Za-z0-9.-]+)?$') { throw "Invalid release tag" }
+          $repo = $env:REPO_SLUG
+
+          $distDir = Join-Path $PWD "dist-out"
+          $stageDir = Join-Path $distDir "cliprs-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $exePath = "target\x86_64-pc-windows-msvc\release\cliprs.exe"
+          Copy-Item $exePath (Join-Path $stageDir "cliprs.exe")
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" $stageDir
+
+          Copy-Item "crates/app/assets/fonts/*.txt" $stageDir
+
+          # Portable offline installer script bundled inside the ZIP (creates Start Menu & Desktop shortcuts)
+          $offlineInstaller = @'
+          $ErrorActionPreference = "Stop"
+          $sourceExe = Join-Path $PSScriptRoot "cliprs.exe"
+          if (-not (Test-Path $sourceExe)) {
+              throw "cliprs.exe not found next to Install-Cliprs.ps1"
+          }
+
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\cliprs"
+          New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+          $destExe = Join-Path $installDir "cliprs.exe"
+          Copy-Item $sourceExe $destExe -Force
+
+          $wsh = New-Object -ComObject WScript.Shell
+          $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+          New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
+          foreach ($shortcutPath in @(
+              (Join-Path $startMenuDir "cliprs.lnk"),
+              (Join-Path ([Environment]::GetFolderPath("Desktop")) "cliprs.lnk")
+          )) {
+              $sc = $wsh.CreateShortcut($shortcutPath)
+              $sc.TargetPath = $destExe
+              $sc.WorkingDirectory = $installDir
+              $sc.IconLocation = "$destExe,0"
+              $sc.Description = "cliprs - Lightweight native game clipper"
+              $sc.Save()
+          }
+
+          Write-Host "Installed cliprs to $destExe" -ForegroundColor Green
+          Write-Host "Created Start Menu and Desktop shortcuts. You can now launch cliprs from the Start Menu."
+          '@
+          $offlineInstaller | Set-Content -Encoding UTF8 (Join-Path $stageDir "Install-Cliprs.ps1")
+
+          # Clean uninstaller script bundled inside the ZIP
+          $uninstaller = @'
+          $ErrorActionPreference = "Stop"
+          $installDir = Join-Path $env:LOCALAPPDATA "Programs\cliprs"
+          $shortcuts = @(
+              (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\cliprs.lnk"),
+              (Join-Path ([Environment]::GetFolderPath("Desktop")) "cliprs.lnk")
+          )
+          foreach ($sc in $shortcuts) {
+              if (Test-Path $sc) { Remove-Item $sc -Force }
+          }
+          if (Test-Path $installDir) {
+              Remove-Item $installDir -Recurse -Force
+          }
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          if (Test-Path $runKey) {
+              Remove-ItemProperty -Path $runKey -Name "cliprs" -ErrorAction SilentlyContinue
+          }
+          Write-Host "Removed cliprs binary, shortcuts, and startup entry." -ForegroundColor Yellow
+          '@
+          $uninstaller | Set-Content -Encoding UTF8 (Join-Path $stageDir "Uninstall-Cliprs.ps1")
+
+          # Portable ZIP archive
+          $zipPath = Join-Path $distDir "cliprs-$version-windows-x86_64.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          # Standalone single-file executable copy for zero-extract download
+          $standaloneExeName = "cliprs-$version-windows-x86_64.exe"
+          $standaloneExe = Join-Path $distDir $standaloneExeName
+          Copy-Item $exePath $standaloneExe
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 $standaloneExe).Hash.ToLowerInvariant()
+
+          # One-liner PowerShell installer with pinned SHA-256 verification and Start Menu + Desktop shortcuts
+          $webInstallerPath = Join-Path $distDir "cliprs-installer.ps1"
+          $webInstaller = @"
+          # cliprs $version Windows Installer (no admin privileges required)
+          `$ErrorActionPreference = "Stop"
+
+          `$releaseUrl = "https://github.com/$repo/releases/download/$version/$standaloneExeName"
+          `$expectedSha256 = "$exeHash"
+          `$installDir = Join-Path `$env:LOCALAPPDATA "Programs\cliprs"
+          `$destExe = Join-Path `$installDir "cliprs.exe"
+          `$tmpExe = Join-Path `$env:TEMP "cliprs-download-$version.exe"
+
+          Write-Host "Downloading cliprs $version..." -ForegroundColor Cyan
+          New-Item -ItemType Directory -Force -Path `$installDir | Out-Null
+          Invoke-WebRequest -Uri `$releaseUrl -OutFile `$tmpExe -UseBasicParsing
+
+          `$actualSha256 = (Get-FileHash -Algorithm SHA256 `$tmpExe).Hash.ToLowerInvariant()
+          if (`$actualSha256 -ne `$expectedSha256) {
+              Remove-Item `$tmpExe -Force -ErrorAction SilentlyContinue
+              throw "SHA-256 checksum mismatch! Expected `$expectedSha256, got `$actualSha256"
+          }
+
+          Move-Item `$tmpExe `$destExe -Force
+
+          `$wsh = New-Object -ComObject WScript.Shell
+          `$startMenuDir = Join-Path `$env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+          New-Item -ItemType Directory -Force -Path `$startMenuDir | Out-Null
+          foreach (`$shortcutPath in @(
+              (Join-Path `$startMenuDir "cliprs.lnk"),
+              (Join-Path ([Environment]::GetFolderPath("Desktop")) "cliprs.lnk")
+          )) {
+              `$sc = `$wsh.CreateShortcut(`$shortcutPath)
+              `$sc.TargetPath = `$destExe
+              `$sc.WorkingDirectory = `$installDir
+              `$sc.IconLocation = "`$destExe,0"
+              `$sc.Description = "cliprs - Lightweight native game clipper"
+              `$sc.Save()
+          }
+
+          Write-Host "cliprs $version installed to `$destExe" -ForegroundColor Green
+          Write-Host "Start Menu and Desktop shortcuts created. Launching cliprs..."
+          Start-Process `$destExe
+          "@
+          $webInstaller | Set-Content -Encoding UTF8 $webInstallerPath
+
+          # Generate Windows SHA-256 checksums with LF line endings (compatible with sha256sum -c)
+          $checksumLines = @()
+          foreach ($artifact in @($standaloneExe, $zipPath, $webInstallerPath)) {
+            $hash = (Get-FileHash -Algorithm SHA256 $artifact).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $artifact
+            $checksumLines += "$hash  $name"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $distDir "SHA256SUMS-windows.txt"),
+            (($checksumLines -join "`n") + "`n"),
+            $utf8NoBom
+          )
+
+          Get-ChildItem $distDir | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cliprs-windows-x86_64
+          path: |
+            dist-out/*.exe
+            dist-out/*.zip
+            dist-out/cliprs-installer.ps1
+            dist-out/SHA256SUMS-windows.txt
+
+  build-macos:
+    name: Package macOS Apple Silicon (.app & .dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Verify tests before packaging
+        run: cargo test --workspace
+
+      - name: Build Cliprs.app bundle and compressed .dmg installer
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-}"
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            VERSION="${INPUT_TAG}"
+          fi
+
+          [[ "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+][A-Za-z0-9.-]+)?$ ]] || exit 1
+          chmod +x ./scripts/bundle-macos.sh
+          ./scripts/bundle-macos.sh --dmg --tag "${VERSION}"
+
+          (
+            cd dist
+            shasum -a 256 ./*.dmg | sed 's|  \./|  |' > SHA256SUMS-macos.txt
+          )
+          ls -lh dist/*.dmg
+          cat dist/SHA256SUMS-macos.txt
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cliprs-macos-arm64
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS-macos.txt
+
+  publish-github-release:
+    permissions:
+      contents: write
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cliprs-windows-x86_64
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cliprs-macos-arm64
+          path: release-assets
+
+      - name: Combine SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cat release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt \
+            | tr -d '\r' \
+            | sort -k2 > release-assets/SHA256SUMS.txt
+          rm -f release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/cliprs-installer.ps1
+            release-assets/*.dmg
+            release-assets/SHA256SUMS.txt

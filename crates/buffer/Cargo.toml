@@ -1,0 +1,24 @@
+[package]
+name = "cliprs-buffer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "In-memory GOP-aligned replay ring buffer and pure-Rust ISO BMFF multi-track MP4 muxer"
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+cliprs-common.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
