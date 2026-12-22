@@ -12,6 +12,25 @@
 //!    `D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET`), immediately close the WGC
 //!    frame so the pool never stalls, and enqueue into a bounded `crossbeam_channel` using
 //!    non-blocking drop-oldest backpressure.
+//!
+//! # Known issue: process abort on native Windows (`0xC0000409`)
+//!
+//! Reported against a native Windows 10 x64 build: every real capture aborts the process with
+//! exit code `0xC0000409` (`STATUS_STACK_BUFFER_OVERRUN` / fast-fail) and no readable error — no
+//! message, no crash log, and `install_panic_hook` never fires because this is not a Rust panic.
+//! The synthetic `--target test` backend is unaffected, so CI and smoke tests do not cover it.
+//!
+//! The abort is a C++/WinRT exception thrown across the FFI boundary, which Rust will not unwind;
+//! `panic = "abort"` in the release profile turns it into a fail-fast. Because that pre-empts the
+//! `?` and `if let Err(..)` handling below, the throwing call is localized only by the last log
+//! line emitted — the one at the end of `D3D11CaptureDevice::new()` in `super::d3d11`. Everything
+//! after it in `WgcCaptureBackend::start` and `D3D11CaptureDevice::from_parts` is a candidate.
+//! The `SetIs*` session setters are the most suspicious, since a thrown exception cannot become
+//! the `Err` their guards expect.
+//!
+//! Do not change these calls on speculation: pin the throwing one with tracing markers in a debug
+//! build first (the dev profile keeps `panic = "unwind"` and prints the real message instead of a
+//! fail-fast).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
