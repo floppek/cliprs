@@ -302,6 +302,12 @@ impl MacOsSckCaptureBackend {
             ));
         }
         let displays = list_sck_displays();
+        if display_index >= displays.len() && (display_index > 0 || !displays.is_empty()) {
+            return Err(ClipError::Capture(format!(
+                "display index {display_index} is out of range ({} display(s) available)",
+                displays.len()
+            )));
+        }
         let label = displays
             .get(display_index)
             .map(|d| d.name.clone())
