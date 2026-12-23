@@ -1,6 +1,6 @@
 # cliprs
 
-**A lightweight, open-source game clipper and instant-replay recorder written in Rust.**
+**A lightweight, open-source game clipper and instant-replay recorder for Windows & macOS written in Rust.**
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
@@ -23,8 +23,9 @@ Grab the latest build (`v0.3.1`) from [**GitHub Releases**](https://github.com/f
 
 - **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.1-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
 - **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.1-macos-arm64.dmg`
-- **Linux (`x86_64`)** — build from source below
 
+> **Windows & macOS only for now** — Linux support is paused and will return later.
+>
 > Unsigned binaries: Windows SmartScreen or macOS Gatekeeper may warn on first launch.
 
 ---
@@ -44,7 +45,7 @@ Grab the latest build (`v0.3.1`) from [**GitHub Releases**](https://github.com/f
 | **Codecs / Containers** | H.264 / HEVC (`.mp4`) & AV1 + Opus (`.webm`) | H.264 / H.265 / AV1 (`.mp4`) |
 | **Built-in Editor** | Library, player, lossless & precise trim, **<10 MB Discord compress** | Built-in editor & highlights |
 | **Cloud Sharing** | Optional opt-in (`nest.rip`) | Built-in Medal cloud hosting |
-| **Platform Support** | Windows 10/11, macOS 13+, Linux (X11/Wayland) | Windows (primary), limited macOS/mobile |
+| **Platform Support** | Windows 10/11, macOS 13+ *(Linux planned)* | Windows (primary), limited macOS/mobile |
 
 ---
 
@@ -53,7 +54,7 @@ Grab the latest build (`v0.3.1`) from [**GitHub Releases**](https://github.com/f
 - **In-memory instant replay** — Keeps the last 15 s / 30 s / 60 s / 120 s in RAM with a hard memory cap. Writes to disk only when you save a clip.
 - **Background game capture** — In *Games only* mode, locks onto the game's window and keeps buffering across Alt-Tab until the game closes.
 - **Quality presets & space estimator** — One-click `Low`, `Medium`, `High`, and `Lossless` presets with live estimated clip size, per-minute rate, and RAM usage.
-- **Hardware encoding** — NVENC, AMD AMF, and Intel QuickSync on Windows; VideoToolbox on macOS; FFmpeg (`libx264` / optional `ffmpeg-next`) on Linux.
+- **Hardware encoding** — NVENC, AMD AMF, and Intel QuickSync on Windows; VideoToolbox on macOS.
 - **Multi-track audio** — Separate Game/System, Microphone (pure-Rust RNNoise), and Voice Chat (Windows per-process loopback) tracks with failure isolation and silence-gap sync.
 - **Built-in Library & Editor** — Browse `.mp4` and `.webm` clips, preview with multi-track mixer, trim losslessly or frame-accurately, and compress clips under 10 MB for Discord.
 - **Zero-login sharing** — Keep everything local, or optionally upload to `nest.rip` (OAuth 2.0 or API key).
@@ -66,7 +67,6 @@ Grab the latest build (`v0.3.1`) from [**GitHub Releases**](https://github.com/f
 | --- | --- | --- |
 | **Windows 10 / 11** | WGC + D3D11 + Media Foundation (NVENC/AMF/QSV) + WASAPI | Tested on Windows 11 Build 26300 (zero-FFmpeg MP4, AV1 WebM + Opus) |
 | **macOS 13+** | ScreenCaptureKit + VideoToolbox + CoreAudio | Tests pass on Apple Silicon (`v0.3.1`); ad-hoc `.dmg` built (`org.cliprs.app`) |
-| **Linux x64** | X11 (`x11grab`) / Wayland (portal + PipeWire) + PulseAudio | Source ready; live desktop testing pending |
 
 ---
 
@@ -74,7 +74,7 @@ Grab the latest build (`v0.3.1`) from [**GitHub Releases**](https://github.com/f
 
 All global shortcuts can be rebound in **Settings → Hotkeys**:
 
-| Action | Windows / Linux | macOS |
+| Action | Windows | macOS |
 | --- | --- | --- |
 | Save clip | `F8` | `Ctrl+Shift+S` |
 | Pause / resume buffer | `Alt+F9` | `Alt+F9` |
@@ -82,15 +82,13 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 | Open Library | `Alt+F11` | `Alt+F11` |
 | Play / pause preview | `Space` | `Space` |
 
-> On Wayland, compositors may block global hotkeys — use the header **Save clip** button.
-
 ---
 
 ## Good to Know
 
 - **AV1 on hybrid GPUs (Windows):** GPUs without native AV1 encoding (e.g., RTX 3070 + Intel UHD 770) fall back to cross-GPU staging (~26–35 fps at 1080p). Use **H.264** or **HEVC** on those systems for zero-copy 60 fps.
 - **WebM support:** Library, thumbnails, and playback support `.webm`; `trim` and `compress` currently support `.mp4` only.
-- **FFmpeg:** Only needed for AV1/Opus/WebM on Windows; H.264/HEVC MP4 workflows are completely zero-FFmpeg on Windows. Required on macOS/Linux.
+- **FFmpeg:** Only needed for AV1/Opus/WebM on Windows; H.264/HEVC MP4 workflows are completely zero-FFmpeg on Windows. Required on macOS.
 
 ---
 
@@ -106,15 +104,7 @@ cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
 ./scripts/bundle-macos.sh --dmg --tag v0.3.1
-
-# Linux (Debian/Ubuntu)
-sudo apt-get install -y pkg-config libasound2-dev libssl-dev ffmpeg pulseaudio-utils
-cargo build --release -p cliprs
-# Optional in-process encoder backend:
-cargo build --release -p cliprs --features cliprs-encoder/ffmpeg-next
 ```
-
-Wayland also needs `python3-gi`, `python3-gst-1.0`, `gstreamer1.0-pipewire`, `gstreamer1.0-plugins-base`, and your DE's `xdg-desktop-portal` backend.
 
 </details>
 
@@ -136,11 +126,11 @@ cliprs upload clip.mp4 [--folder <uuid>]
 <details>
 <summary><b>Config, Clips & Logs</b></summary>
 
-| | Windows | macOS | Linux |
-| --- | --- | --- | --- |
-| **Config** | `%APPDATA%\cliprs\cliprs\config\config.toml` | `~/Library/Application Support/org.cliprs.cliprs/config.toml` | `~/.config/cliprs/config.toml` |
-| **Clips** | `%USERPROFILE%\Videos\cliprs` | `~/Movies/cliprs` | `~/Videos/cliprs` |
-| **Logs** | `%LOCALAPPDATA%\cliprs\` | `~/Library/Application Support/cliprs/` | `~/.local/share/cliprs/` |
+| | Windows | macOS |
+| --- | --- | --- |
+| **Config** | `%APPDATA%\cliprs\cliprs\config\config.toml` | `~/Library/Application Support/org.cliprs.cliprs/config.toml` |
+| **Clips** | `%USERPROFILE%\Videos\cliprs` | `~/Movies/cliprs` |
+| **Logs** | `%LOCALAPPDATA%\cliprs\` | `~/Library/Application Support/cliprs/` |
 
 </details>
 

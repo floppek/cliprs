@@ -246,66 +246,11 @@ jobs:
             dist/*.dmg
             dist/SHA256SUMS-macos.txt
 
-  build-linux:
-    name: Package Linux x86_64 Release
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libssl-dev
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Build release binary
-        run: cargo build --release --locked -p cliprs
-
-      - name: Package Linux tar.gz and SHA-256 checksum
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME:-}"
-          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
-            VERSION="${INPUT_TAG}"
-          fi
-          [[ "$VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+([-+][A-Za-z0-9.-]+)?$ ]] || exit 1
-          STAGE="dist-linux/cliprs-${VERSION}-linux-x86_64"
-          mkdir -p "$STAGE"
-          cp target/release/cliprs "$STAGE/cliprs"
-          cp scripts/cliprs-linux.sh "$STAGE/start.sh"
-          chmod +x "$STAGE/cliprs" "$STAGE/start.sh"
-          cp README.md LICENSE-MIT LICENSE-APACHE crates/app/assets/fonts/*.txt "$STAGE/"
-          tar -C dist-linux -czf "dist-linux/cliprs-${VERSION}-linux-x86_64.tar.gz" "cliprs-${VERSION}-linux-x86_64"
-          (
-            cd dist-linux
-            sha256sum "cliprs-${VERSION}-linux-x86_64.tar.gz" > SHA256SUMS-linux.txt
-          )
-          ls -lh dist-linux/*.tar.gz
-          cat dist-linux/SHA256SUMS-linux.txt
-
-      - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: cliprs-linux-x86_64
-          path: |
-            dist-linux/*.tar.gz
-            dist-linux/SHA256SUMS-linux.txt
-
   publish-github-release:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build-windows, build-macos, build-linux]
+    needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -321,19 +266,13 @@ jobs:
           name: cliprs-macos-arm64
           path: release-assets
 
-      - name: Download Linux artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: cliprs-linux-x86_64
-          path: release-assets
-
       - name: Combine SHA-256 checksums
         run: |
           set -euo pipefail
-          cat release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt release-assets/SHA256SUMS-linux.txt \
+          cat release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt \
             | tr -d '\r' \
             | sort -k2 > release-assets/SHA256SUMS.txt
-          rm -f release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt release-assets/SHA256SUMS-linux.txt
+          rm -f release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt
           cat release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -345,5 +284,4 @@ jobs:
             release-assets/*.zip
             release-assets/cliprs-installer.ps1
             release-assets/*.dmg
-            release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt
