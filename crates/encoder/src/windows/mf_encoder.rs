@@ -28,6 +28,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_High,
     eAVEncH264VProfile_Main, CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
@@ -255,14 +256,15 @@ fn inspect_async_event(event: &IMFMediaEvent) -> Result<u32> {
 }
 
 struct MfRuntime {
-    // Field order matters! COM objects are dropped top-to-bottom BEFORE `_mf_guard` runs `MFShutdown`.
+    // Field order matters! COM objects are dropped top-to-bottom BEFORE `_device_manager`
+    // and `_mf_guard` (`MFShutdown` / `CoDecrementMTAUsage`).
     info: HardwareEncoderInfo,
     video_processor: Option<GpuVideoProcessor>,
     cpu_readback_staging: Option<CpuReadbackStaging>,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
-    _device_manager: Option<IMFDXGIDeviceManager>,
     transform: IMFTransform,
+    _device_manager: Option<IMFDXGIDeviceManager>,
     activate: IMFActivate,
     is_async: bool,
     pending_need_input: u32,
@@ -276,12 +278,14 @@ struct MfRuntime {
 
 impl Drop for MfRuntime {
     fn drop(&mut self) {
-        // SAFETY: Notifying EOS and shutting down the MFT activation handle before COM release
-        // and `MFShutdown` (which runs automatically when `_mf_guard` drops last).
+        // SAFETY: Notify EOS (only if not already drained in `flush()`) and shut down the MFT
+        // activation handle before releasing `transform`, `_device_manager`, and `_mf_guard`.
         unsafe {
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            if !self.drained {
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            }
             let _ = self.activate.ShutdownObject();
         }
     }
@@ -352,17 +356,57 @@ impl MfVideoEncoder {
         self.runtime.as_ref().map(|rt| &rt.info)
     }
 
-    fn create_owned_d3d11_device() -> Result<ID3D11Device> {
+    fn vendor_pci_id(vendor: crate::EncoderVendor) -> Option<u32> {
+        match vendor {
+            crate::EncoderVendor::Nvenc => Some(0x10DE),
+            crate::EncoderVendor::Amf => Some(0x1002),
+            crate::EncoderVendor::QuickSync => Some(0x8086),
+            _ => None,
+        }
+    }
+
+    fn device_vendor_id(device: &ID3D11Device) -> Option<u32> {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        Some(desc.VendorId)
+    }
+
+    fn create_owned_d3d11_device_for_vendor(vendor: crate::EncoderVendor) -> Result<ID3D11Device> {
+        let target_pci = Self::vendor_pci_id(vendor);
+        let matched_adapter = target_pci.and_then(|pci| {
+            let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+            let mut idx = 0u32;
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+                idx += 1;
+                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                    if desc.VendorId == pci {
+                        return Some(adapter);
+                    }
+                }
+            }
+            None
+        });
+
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
+        let driver_type = if matched_adapter.is_some() {
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
+        let adapter_param: Option<&windows::Win32::Graphics::Dxgi::IDXGIAdapter> = None;
+        let owned_adapter = matched_adapter.and_then(|a| {
+            a.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>()
+                .ok()
+        });
+        let adapter_ref = owned_adapter.as_ref().or(adapter_param);
 
-        // Try hardware device with BGRA + Video support first; fall back to BGRA-only if driver omits video flag.
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        // SAFETY: Standard D3D11 hardware device creation with null adapter (default GPU).
         let res = unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter_ref,
+                driver_type,
                 HMODULE::default(),
                 flags,
                 Some(&feature_levels),
@@ -373,11 +417,10 @@ impl MfVideoEncoder {
             )
         };
         if res.is_err() {
-            // SAFETY: Fallback hardware device creation without explicit video flag.
             unsafe {
                 D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
+                    adapter_ref,
+                    driver_type,
                     HMODULE::default(),
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&feature_levels),
@@ -393,10 +436,7 @@ impl MfVideoEncoder {
         let device = device.ok_or_else(|| {
             ClipError::Encoder("D3D11CreateDevice returned null device".to_string())
         })?;
-
-        // Enable D3D11 multithread protection as required for `IMFDXGIDeviceManager`.
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            // SAFETY: Enabling thread-safe locking on the immediate context.
             let _ = unsafe { mt.SetMultithreadProtected(true) };
         }
         Ok(device)
@@ -497,9 +537,9 @@ impl MfVideoEncoder {
         }
 
         let mt = make_type(None)?;
-        // SAFETY: Valid HEVC `IMFMediaType` configured above.
+        // SAFETY: Valid HEVC or AV1 `IMFMediaType` configured above.
         unsafe { transform.SetOutputType(output_stream_id, &mt, 0) }
-            .map_err(|e| ClipError::Encoder(format!("MFT SetOutputType(HEVC) failed: {e}")))
+            .map_err(|e| ClipError::Encoder(format!("MFT SetOutputType({codec}) failed: {e}")))
     }
 
     fn configure_input_type(
@@ -739,7 +779,11 @@ impl MfVideoEncoder {
             (copied, time_hns, dur_hns, is_clean)
         };
 
-        let data: Bytes = normalize_to_4byte_annex_b(&raw_bytes);
+        let data: Bytes = if self.codec == VideoCodec::Av1 {
+            strip_ivf_framing(&raw_bytes)
+        } else {
+            normalize_to_4byte_annex_b(&raw_bytes)
+        };
         let _ = self.param_cache.ingest(&data);
 
         let is_keyframe = clean_point || contains_keyframe(self.codec, &data);
@@ -941,46 +985,82 @@ impl VideoEncoder for MfVideoEncoder {
             }
         }
 
-        // Acquire or create D3D11 device and bind `IMFDXGIDeviceManager` to the MFT.
-        let d3d_device = match &self.shared_d3d11_device {
-            Some(handle) => handle.device().clone(),
-            None => Self::create_owned_d3d11_device()?,
+        // Acquire or create D3D11 device matching the MFT's GPU vendor when possible.
+        // On hybrid-GPU systems (e.g. NVIDIA RTX 3070 capture + Intel QuickSync AV1 MFT),
+        // binding the wrong GPU's D3D11 device causes `MF_E_UNSUPPORTED_D3D_TYPE` (0xC00D6D76).
+        let mft_vendor_pci = Self::vendor_pci_id(info.vendor);
+        let shared_matches_vendor = self.shared_d3d11_device.as_ref().is_some_and(|handle| {
+            let dev_pci = Self::device_vendor_id(handle.device());
+            match (mft_vendor_pci, dev_pci) {
+                (Some(want), Some(have)) => want == have,
+                _ => true,
+            }
+        });
+
+        let (d3d_device, allow_zero_copy) = if shared_matches_vendor {
+            let dev = self
+                .shared_d3d11_device
+                .as_ref()
+                .expect("checked above")
+                .device()
+                .clone();
+            (dev, true)
+        } else {
+            let dev = Self::create_owned_d3d11_device_for_vendor(info.vendor)?;
+            // If a shared capture device exists on a *different* GPU, skip zero-copy D3D
+            // sharing and feed CPU-staged NV12 buffers to the MFT instead.
+            let zero_copy = self.shared_d3d11_device.is_none();
+            if !zero_copy {
+                info!(
+                    encoder = %info.friendly_name,
+                    vendor = ?info.vendor,
+                    "MFT GPU vendor differs from capture D3D11 device; using staged NV12 path"
+                );
+            }
+            (dev, zero_copy)
         };
         if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
             // SAFETY: Ensuring multithread protection on shared or owned D3D11 device.
             let _ = unsafe { mt.SetMultithreadProtected(true) };
         }
 
-        let mut reset_token: u32 = 0;
-        let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
-        // SAFETY: Creating `IMFDXGIDeviceManager` and binding our D3D11 device.
-        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt) }
-            .map_err(|e| ClipError::Encoder(format!("MFCreateDXGIDeviceManager failed: {e}")))?;
-        let device_manager = manager_opt.ok_or_else(|| {
-            ClipError::Encoder("MFCreateDXGIDeviceManager returned null manager".to_string())
-        })?;
-        unsafe { device_manager.ResetDevice(&d3d_device, reset_token) }.map_err(|e| {
-            ClipError::Encoder(format!("IMFDXGIDeviceManager::ResetDevice failed: {e}"))
-        })?;
+        let mut uses_d3d_surfaces = false;
+        let mut bound_manager: Option<IMFDXGIDeviceManager> = None;
+        if allow_zero_copy {
+            let mut reset_token: u32 = 0;
+            let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+            // SAFETY: Creating `IMFDXGIDeviceManager` and binding our D3D11 device.
+            unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt) }.map_err(
+                |e| ClipError::Encoder(format!("MFCreateDXGIDeviceManager failed: {e}")),
+            )?;
+            let device_manager = manager_opt.ok_or_else(|| {
+                ClipError::Encoder("MFCreateDXGIDeviceManager returned null manager".to_string())
+            })?;
+            unsafe { device_manager.ResetDevice(&d3d_device, reset_token) }.map_err(|e| {
+                ClipError::Encoder(format!("IMFDXGIDeviceManager::ResetDevice failed: {e}"))
+            })?;
 
-        // SAFETY: Passing `IMFDXGIDeviceManager*` as `ULONG_PTR` per `MFT_MESSAGE_SET_D3D_MANAGER`.
-        let d3d_bind_res = unsafe {
-            transform.ProcessMessage(
-                MFT_MESSAGE_SET_D3D_MANAGER,
-                device_manager.as_raw() as usize,
-            )
-        };
-        let (uses_d3d_surfaces, bound_manager) = match d3d_bind_res {
-            Ok(()) => (true, Some(device_manager)),
-            Err(err) => {
-                debug!(
-                    name = %info.friendly_name,
-                    error = %err,
-                    "MFT declined MFT_MESSAGE_SET_D3D_MANAGER; using CPU NV12 buffers"
-                );
-                (false, None)
+            // SAFETY: Passing `IMFDXGIDeviceManager*` as `ULONG_PTR` per `MFT_MESSAGE_SET_D3D_MANAGER`.
+            let d3d_bind_res = unsafe {
+                transform.ProcessMessage(
+                    MFT_MESSAGE_SET_D3D_MANAGER,
+                    device_manager.as_raw() as usize,
+                )
+            };
+            match d3d_bind_res {
+                Ok(()) => {
+                    uses_d3d_surfaces = true;
+                    bound_manager = Some(device_manager);
+                }
+                Err(err) => {
+                    debug!(
+                        name = %info.friendly_name,
+                        error = %err,
+                        "MFT declined MFT_MESSAGE_SET_D3D_MANAGER; using CPU NV12 buffers"
+                    );
+                }
             }
-        };
+        }
 
         // Determine input/output stream IDs (`E_NOTIMPL` means IDs are 0 and 0 per MSDN).
         let mut in_ids = [0u32; 1];
@@ -999,7 +1079,7 @@ impl VideoEncoder for MfVideoEncoder {
         }
 
         // Media Foundation video encoders require SetOutputType BEFORE SetInputType.
-        Self::configure_output_type(
+        let negotiate_res = Self::configure_output_type(
             &transform,
             output_stream_id,
             config.codec,
@@ -1007,8 +1087,32 @@ impl VideoEncoder for MfVideoEncoder {
             out_h,
             fps,
             config.bitrate_kbps,
-        )?;
-        Self::configure_input_type(&transform, input_stream_id, out_w, out_h, fps)?;
+        )
+        .and_then(|()| Self::configure_input_type(&transform, input_stream_id, out_w, out_h, fps));
+        if let Err(err) = negotiate_res {
+            if uses_d3d_surfaces {
+                debug!(
+                    encoder = %info.friendly_name,
+                    error = %err,
+                    "D3D media type negotiation failed; retrying MFT without D3D manager"
+                );
+                let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0) };
+                bound_manager = None;
+                uses_d3d_surfaces = false;
+                Self::configure_output_type(
+                    &transform,
+                    output_stream_id,
+                    config.codec,
+                    out_w,
+                    out_h,
+                    fps,
+                    config.bitrate_kbps,
+                )?;
+                Self::configure_input_type(&transform, input_stream_id, out_w, out_h, fps)?;
+            } else {
+                return Err(err);
+            }
+        }
 
         // Re-apply ICodecAPI parameters after media type negotiation for drivers that reset defaults.
         if let Some(api) = &codec_api {
@@ -1206,4 +1310,23 @@ impl VideoEncoder for MfVideoEncoder {
     fn codec_config(&self) -> Option<Bytes> {
         self.param_cache.codec_config()
     }
+}
+
+/// Strip optional IVF (`DKIF`) file/frame headers emitted by some Windows AV1 MFTs (such as
+/// Intel QuickSync AV1) so packets contain raw low-overhead AV1 OBUs required by WebM (`V_AV1`).
+fn strip_ivf_framing(raw: &[u8]) -> Bytes {
+    let mut slice = raw;
+    if slice.len() >= 44 && &slice[0..4] == b"DKIF" && &slice[8..12] == b"AV01" {
+        let hdr_len = u16::from_le_bytes([slice[6], slice[7]]) as usize;
+        if hdr_len >= 32 && hdr_len < slice.len() {
+            slice = &slice[hdr_len..];
+        }
+    }
+    if slice.len() > 12 {
+        let frame_size = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        if frame_size == slice.len() - 12 {
+            slice = &slice[12..];
+        }
+    }
+    Bytes::copy_from_slice(slice)
 }

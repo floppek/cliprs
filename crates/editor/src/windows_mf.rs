@@ -6,11 +6,17 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use cliprs_common::{ClipError, Result};
+use std::sync::OnceLock;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-use windows::Win32::Media::MediaFoundation::{
-    MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
-};
+
+use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+/// Process-lifetime Media Foundation initialization state.
+///
+/// Keeping Media Foundation initialized avoids cycling `RTWorkQ.dll` teardown across
+/// consecutive hardware-accelerated `IMFSinkWriter` / `IMFSourceReader` sessions.
+static MF_INITIALIZED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
 /// RAII guard balancing `CoInitializeEx` and `CoUninitialize` on the current thread.
 ///
@@ -50,26 +56,20 @@ impl Drop for ComGuard {
     }
 }
 
-/// RAII guard balancing `MFStartup` and `MFShutdown`.
-///
-/// Always declare this BEFORE COM/MF objects that must be dropped prior to shutdown
-/// (Rust drops local variables in reverse declaration order, so declare `ComGuard`,
-/// then `MfSessionGuard`, then MF interfaces).
+/// Guard ensuring Media Foundation is initialized for the process lifetime.
 pub(crate) struct MfSessionGuard;
 
 impl MfSessionGuard {
     pub(crate) fn new() -> Result<Self> {
-        // SAFETY: `MFStartup` is reference-counted per process and paired with `MFShutdown`.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-            .map_err(|e| ClipError::Editor(format!("MFStartup failed: {e}")))?;
+        let res = MF_INITIALIZED.get_or_init(|| {
+            // SAFETY: Called once per process so `RTWorkQ.dll` is never torn down while
+            // async hardware MFT callbacks may still be in flight.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|e| e.to_string())
+        });
+        if let Err(err) = res {
+            return Err(ClipError::Editor(format!("MFStartup failed: {err}")));
+        }
         Ok(Self)
-    }
-}
-
-impl Drop for MfSessionGuard {
-    fn drop(&mut self) {
-        // SAFETY: Paired 1-to-1 with `MFStartup` in `MfSessionGuard::new`.
-        let _ = unsafe { MFShutdown() };
     }
 }
 
@@ -103,6 +103,76 @@ pub(crate) fn secs_to_hns(secs: f64) -> i64 {
     } else {
         (secs * 10_000_000.0).round() as i64
     }
+}
+
+/// Active display crop rectangle extracted from a Media Foundation video media type's
+/// `MF_MT_MINIMUM_DISPLAY_APERTURE` (or `MF_MT_GEOMETRIC_APERTURE`), clamped safely within
+/// `(coded_width, coded_height)` so H.264/HEVC macroblock padding rows (e.g. `640x368` for
+/// `640x360`, or `1920x1088` for `1920x1080`) are never exposed in thumbnails or editor playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MfVideoCrop {
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MfVideoCrop {
+    pub(crate) const fn full(coded_width: u32, coded_height: u32) -> Self {
+        Self {
+            offset_x: 0,
+            offset_y: 0,
+            width: coded_width,
+            height: coded_height,
+        }
+    }
+}
+
+/// Query the active display rectangle for a decoded Media Foundation video `IMFMediaType`.
+///
+/// Falls back to the full `(coded_width, coded_height)` when no valid display aperture is set.
+pub(crate) fn query_mf_video_crop(
+    mt: &windows::Win32::Media::MediaFoundation::IMFMediaType,
+    coded_width: u32,
+    coded_height: u32,
+) -> MfVideoCrop {
+    use windows::Win32::Media::MediaFoundation::{
+        MFVideoArea, MF_MT_GEOMETRIC_APERTURE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    };
+
+    for attr in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut area = MFVideoArea::default();
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut area as *mut MFVideoArea).cast::<u8>(),
+                std::mem::size_of::<MFVideoArea>(),
+            )
+        };
+        let mut copied: u32 = 0;
+        // SAFETY: `bytes` is a valid mutable slice over `MFVideoArea`.
+        if unsafe { mt.GetBlob(attr, bytes, Some(&mut copied)) }.is_ok()
+            && copied as usize == std::mem::size_of::<MFVideoArea>()
+        {
+            let ox = area.OffsetX.value.max(0) as u32;
+            let oy = area.OffsetY.value.max(0) as u32;
+            let aw = area.Area.cx;
+            let ah = area.Area.cy;
+            if aw >= 2
+                && ah >= 2
+                && ox.saturating_add(aw as u32) <= coded_width
+                && oy.saturating_add(ah as u32) <= coded_height
+            {
+                return MfVideoCrop {
+                    offset_x: ox,
+                    offset_y: oy,
+                    width: aw as u32,
+                    height: ah as u32,
+                };
+            }
+        }
+    }
+
+    MfVideoCrop::full(coded_width, coded_height)
 }
 
 /// Convert Media Foundation 100-nanosecond (HNS) units to seconds.

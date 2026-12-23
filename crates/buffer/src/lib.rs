@@ -7,6 +7,7 @@ pub mod bitstream;
 pub mod exporter;
 pub mod mp4_muxer;
 pub mod ring;
+pub mod webm_muxer;
 
 pub use cliprs_common::{
     AudioCodec, AudioTrackInfo, AudioTrackKind, BufferConfig, ClipError, ClipMetadata,
@@ -24,6 +25,7 @@ pub use ring::{
     AudioTrackSnapshot, BufferStats, ClipSnapshot, GopBucket, PushOutcome, ReplayRingBuffer,
     TimestampPolicy,
 };
+pub use webm_muxer::write_webm_to_file;
 
 #[cfg(test)]
 mod tests;

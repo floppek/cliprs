@@ -154,6 +154,7 @@ impl From<CliResolution> for ResolutionPreset {
 pub enum CliCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl From<CliCodec> for VideoCodec {
@@ -161,6 +162,7 @@ impl From<CliCodec> for VideoCodec {
         match value {
             CliCodec::H264 => Self::H264,
             CliCodec::Hevc => Self::Hevc,
+            CliCodec::Av1 => Self::Av1,
         }
     }
 }
@@ -429,7 +431,7 @@ fn run_test_capture(args: &TestCaptureArgs, base_config: AppConfig) -> Result<()
         report.elapsed.as_secs_f64() * 1000.0
     );
     println!(
-        "Output MP4      : {} ({file_size_bytes} bytes / {file_size_mib:.2} MiB)",
+        "Output          : {} ({file_size_bytes} bytes / {file_size_mib:.2} MiB)",
         report.output_path.display()
     );
     println!(
@@ -635,7 +637,7 @@ fn run_info(config: &AppConfig, config_path: &std::path::Path) {
     );
 
     println!("\nAvailable Video Encoders:");
-    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
         let encoders = available_encoders(codec);
         println!("  [{}]", codec.as_str().to_ascii_uppercase());
         if encoders.is_empty() {

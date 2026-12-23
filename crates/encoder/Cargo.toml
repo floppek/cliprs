@@ -7,11 +7,18 @@ license.workspace = true
 authors.workspace = true
 description = "Hardware and software video/audio encoders (Windows Media Foundation MFTs for NVENC/AMF/QuickSync)"
 
+[features]
+default = []
+ffmpeg-next = ["dep:ffmpeg-next"]
+
 [dependencies]
 bytes.workspace = true
 cliprs-common.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-next = { version = "8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

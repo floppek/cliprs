@@ -9,7 +9,9 @@ use cliprs_common::linux_pipe::MediaPipe;
 use std::{process::Command, time::Duration};
 
 fn run_pactl(args: &[&str]) -> Option<String> {
-    let out = Command::new("pactl").args(args).output().ok()?;
+    let mut cmd = Command::new("pactl");
+    cliprs_common::force_english_locale(&mut cmd);
+    let out = cmd.args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -86,6 +88,7 @@ impl AudioCaptureBackend for PulseSource {
             }
         };
         let mut cmd = Command::new("parec");
+        cliprs_common::force_english_locale(&mut cmd);
         cmd.args([
             "--raw",
             "--format=float32le",

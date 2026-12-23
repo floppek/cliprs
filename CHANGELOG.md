@@ -2,6 +2,24 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.1] - 2026-12-23
+
+### Added
+- **Quality presets & live storage estimate:** Added one-click `Low`, `Medium`, `High`, and `Lossless` presets (with automatic `Custom` detection) plus live estimated clip size, per-minute rate, 10-clip estimate, and buffer RAM readout in **Settings → Capture**. Widened bitrate (`2–60 Mbps`) and memory cap (`32–512 MB`) sliders with automatic RAM headroom adjustment.
+- **AV1 (WebM) recording with multi-track Opus audio:** Added `VideoCodec::Av1`, a pure-Rust EBML/Matroska WebM muxer (`crates/buffer/src/webm_muxer.rs`), Windows Media Foundation AV1 encoder support (including hybrid-GPU CPU-staged NV12 fallback and Intel QuickSync IVF header stripping), FFmpeg pipe AV1 backends (`nvenc`, `qsv`, `svt-av1`, `libaom`), and a streaming `ffmpeg`/`libopus` Opus audio encoder (`crates/audio/src/opus_encoder.rs`) with Ogg packet parsing and silence gap bridging.
+- **WebM Library indexing, thumbnails & preview playback:** Added a pure-Rust EBML/WebM prober (`crates/editor/src/webm_probe.rs`), `.webm` indexing in Library (ignoring `.part.webm`), FFmpeg-backed thumbnailing and video/multi-track Opus playback on Windows for `.webm` clips (keeping zero-FFmpeg Media Foundation for `.mp4`), with `CREATE_NO_WINDOW`.
+- **Optional Linux `ffmpeg-next` encoder backend:** Added feature-gated in-process `libavcodec` + `libswscale` encoder (`crates/encoder/src/linux_ffmpeg_next.rs`, `--features cliprs-encoder/ffmpeg-next`) supporting H.264/HEVC/AV1.
+- **English UI & CLI error enforcement:** Translated `scripts/cliprs-linux.sh` to English, forced `LC_ALL=C` / `LANG=C` / `LC_MESSAGES=C` on subprocesses (`force_english_locale`), and set Windows preferred UI language to `en-US` (`SetProcessPreferredUILanguages` + `SetThreadUILanguage(0x0409)`).
+- **Linux release packaging in CI:** Added a `build-linux` job to `.github/workflows/release.yml` packaging `cliprs-<version>-linux-x86_64.tar.gz` alongside Windows and macOS artifacts.
+
+### Fixed
+- **Per-window background capture & Alt-Tab retention:** `Games only` (`AutoGame`) now checks process/window liveness (`is_game_process_alive`) so Alt-Tabbing to Discord, Chrome, or Cliprs preserves the replay buffer until the game actually closes, and locks WGC onto the detected game's `HWND` (`CreateForWindow`, falling back to monitor capture only if `CreateForWindow` fails) so background recordings capture the game window rather than other desktop apps.
+- **Windows Media Foundation stability & AV1 compatibility:** Fixed intermittent `0xC0000005` crashes during `MFShutdown` teardown via process-lifetime `OnceLock` initialization and `MtaUsageGuard`, fixed `MfRuntime` drop order, fixed `0xC00D6D76` (`MF_E_UNSUPPORTED_D3D_TYPE`) on hybrid GPUs (e.g., RTX 3070 + Intel UHD 770), stripped `DKIF` IVF framing emitted by Intel QuickSync AV1 MFT, and added recovery backoff in `maybe_bg_recover_pipeline`.
+- **Windows Editor fidelity:** Fixed decoded MF frame display-aperture cropping, preserved MP4 `elst` audio start delays in `decode_audio_tracks_mf`, and added pure-Rust streaming `ensure_fast_start_mp4` box relocation after `IMFSinkWriter::Finalize`.
+
+### Changed
+- Bumped workspace version and Windows/macOS packaging metadata from `0.3.0` to `0.3.1`.
+
 ## [0.3.0] - 2026-12-22
 
 ### Fixed

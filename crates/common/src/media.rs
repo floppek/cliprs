@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl VideoCodec {
@@ -16,7 +17,30 @@ impl VideoCodec {
         match self {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
+            Self::Av1 => "av1",
         }
+    }
+
+    /// Human-readable display label for UI controls and diagnostics.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+
+    /// Default output container file extension (without leading dot).
+    pub fn container_ext(self) -> &'static str {
+        match self {
+            Self::H264 | Self::Hevc => "mp4",
+            Self::Av1 => "webm",
+        }
+    }
+
+    /// Returns `true` when this codec targets the WebM (`.webm`) container instead of MP4.
+    pub fn is_webm(self) -> bool {
+        matches!(self, Self::Av1)
     }
 }
 
@@ -94,6 +118,98 @@ fn scale_to_height(src_w: u32, src_h: u32, target_h: u32) -> (u32, u32) {
 fn ensure_even(dim: u32) -> u32 {
     let clamped = dim.max(2);
     clamped & !1
+}
+
+/// One-click clip recording quality preset mapping to resolution, frame rate, bitrate, and
+/// keyframe interval. Derived cleanly from [`AppConfig`](crate::AppConfig) fields so existing
+/// `config.toml` files remain 100% backward-compatible with no extra persisted state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityPreset {
+    /// 720p · 30 fps · 4 Mbps — smallest files, easy sharing.
+    Low,
+    /// 1080p · 30 fps · 8 Mbps — balanced quality and disk footprint.
+    Medium,
+    /// 1080p · 60 fps · 16 Mbps — smooth high-clarity gameplay.
+    High,
+    /// Native source · 60 fps · 50 Mbps · 1s GOP — near-lossless master.
+    Lossless,
+}
+
+impl QualityPreset {
+    /// Ordered list of all built-in quality presets from smallest to highest quality.
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Lossless];
+
+    /// Short display label used in segmented controls and summaries.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Lossless => "Lossless",
+        }
+    }
+
+    /// Concise technical summary of the preset parameters.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Low => "720p · 30 fps · 4 Mbps",
+            Self::Medium => "1080p · 30 fps · 8 Mbps",
+            Self::High => "1080p · 60 fps · 16 Mbps",
+            Self::Lossless => "Source · 60 fps · 50 Mbps",
+        }
+    }
+
+    /// Short user-facing description of when to pick this preset.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Low => "720p · 30 fps · 4 Mbps — small files, easy to share",
+            Self::Medium => "1080p · 30 fps · 8 Mbps — balanced size & sharpness",
+            Self::High => "1080p · 60 fps · 16 Mbps — smooth, crisp gameplay",
+            Self::Lossless => "Source · 60 fps · 50 Mbps — near-lossless master",
+        }
+    }
+
+    /// Target output resolution preset.
+    pub const fn resolution(self) -> ResolutionPreset {
+        match self {
+            Self::Low => ResolutionPreset::P720,
+            Self::Medium | Self::High => ResolutionPreset::P1080,
+            Self::Lossless => ResolutionPreset::Source,
+        }
+    }
+
+    /// Target capture/encode frame rate.
+    pub const fn fps(self) -> u32 {
+        match self {
+            Self::Low | Self::Medium => 30,
+            Self::High | Self::Lossless => 60,
+        }
+    }
+
+    /// Target video bitrate in kbps (before optional `auto_compress` scaling).
+    pub const fn bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Low => 4_000,
+            Self::Medium => 8_000,
+            Self::High => 16_000,
+            Self::Lossless => 50_000,
+        }
+    }
+
+    /// Keyframe (IDR) interval in seconds.
+    pub const fn keyframe_interval_secs(self) -> u32 {
+        match self {
+            Self::Low | Self::Medium | Self::High => 2,
+            Self::Lossless => 1,
+        }
+    }
+}
+
+impl fmt::Display for QualityPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 /// Preferred hardware or software video encoder backend.

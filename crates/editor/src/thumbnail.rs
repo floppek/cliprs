@@ -108,7 +108,11 @@ pub fn extract_preview_frame_rgba(
 
     #[cfg(target_os = "windows")]
     {
-        extract_preview_windows_mf(video_path, seek_secs, max_width)
+        if crate::webm_probe::is_webm_path(video_path) {
+            extract_preview_ffmpeg(video_path, seek_secs, max_width)
+        } else {
+            extract_preview_windows_mf(video_path, seek_secs, max_width)
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -204,7 +208,10 @@ fn extract_preview_windows_mf(
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows_core::{Interface, GUID, PCWSTR};
 
-    use crate::windows_mf::{path_to_wide_null, secs_to_hns, unpack_u64, ComGuard, MfSessionGuard};
+    use crate::windows_mf::{
+        path_to_wide_null, query_mf_video_crop, secs_to_hns, unpack_u64, ComGuard, MfSessionGuard,
+        MfVideoCrop,
+    };
 
     let _com = ComGuard::init_mta()?;
     let _mf = MfSessionGuard::new()?;
@@ -254,73 +261,105 @@ fn extract_preview_windows_mf(
         }
     }
 
-    let decode_sample_rgba =
-        |sample: &IMFSample, width: u32, height: u32, default_stride: i32| -> Result<Vec<u8>> {
-            if width == 0 || height == 0 {
+    let decode_sample_rgba = |sample: &IMFSample,
+                              coded_w: u32,
+                              coded_h: u32,
+                              crop: MfVideoCrop,
+                              default_stride: i32|
+     -> Result<Vec<u8>> {
+        if crop.width == 0 || crop.height == 0 || coded_w == 0 || coded_h == 0 {
+            return Err(ClipError::Editor(format!(
+                "decoded MF video frame has zero dimensions (coded {coded_w}x{coded_h}, crop {}x{})",
+                crop.width, crop.height
+            )));
+        }
+        let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }?;
+
+        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+            let mut scanline0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }?;
+            let _unlock = Lock2DGuard(&buf2d);
+
+            if scanline0.is_null() {
+                return Err(ClipError::Editor(
+                    "IMF2DBuffer::Lock2D returned null scanline pointer".to_string(),
+                ));
+            }
+            let min_coded_row_bytes = (coded_w as usize)
+                .checked_mul(4)
+                .ok_or_else(|| ClipError::Editor("frame width overflow".to_string()))?;
+            if (pitch.unsigned_abs() as usize) < min_coded_row_bytes {
                 return Err(ClipError::Editor(format!(
-                    "decoded MF video frame has zero dimensions ({width}x{height})"
+                    "IMF2DBuffer::Lock2D pitch {pitch} smaller than coded row width {min_coded_row_bytes}"
                 )));
             }
-            let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }?;
+            let w = crop.width as usize;
+            let h = crop.height as usize;
+            let row_bytes = w
+                .checked_mul(4)
+                .ok_or_else(|| ClipError::Editor("crop width overflow".to_string()))?;
+            let x_byte_off = (crop.offset_x as usize)
+                .checked_mul(4)
+                .ok_or_else(|| ClipError::Editor("crop offset overflow".to_string()))?;
 
-            if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
-                let mut scanline0: *mut u8 = std::ptr::null_mut();
-                let mut pitch: i32 = 0;
-                unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }?;
-                let _unlock = Lock2DGuard(&buf2d);
-
-                if scanline0.is_null() {
-                    return Err(ClipError::Editor(
-                        "IMF2DBuffer::Lock2D returned null scanline pointer".to_string(),
-                    ));
+            let mut out = vec![0u8; row_bytes * h];
+            for y in 0..h {
+                // SAFETY: `IMF2DBuffer::Lock2D` succeeded, `scanline0` is non-null,
+                // `|pitch| >= coded_w * 4`, and `crop` is clamped inside `(coded_w, coded_h)`.
+                let row_ptr = unsafe {
+                    scanline0
+                        .offset(((crop.offset_y as usize + y) as isize) * (pitch as isize))
+                        .add(x_byte_off)
+                };
+                let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
+                let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
                 }
-                let w = width as usize;
-                let h = height as usize;
-                let row_bytes = w
-                    .checked_mul(4)
-                    .ok_or_else(|| ClipError::Editor("frame width overflow".to_string()))?;
-                if (pitch.unsigned_abs() as usize) < row_bytes {
-                    return Err(ClipError::Editor(format!(
-                        "IMF2DBuffer::Lock2D pitch {pitch} smaller than row width {row_bytes}"
-                    )));
-                }
-
-                let mut out = vec![0u8; row_bytes * h];
-                for y in 0..h {
-                    // SAFETY: `IMF2DBuffer::Lock2D` succeeded, `scanline0` is non-null, and
-                    // `|pitch| >= width * 4`, guaranteeing `row_bytes` readable bytes per row.
-                    let row_ptr = unsafe { scanline0.offset((y as isize) * (pitch as isize)) };
-                    let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
-                    let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                    {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = 255;
-                    }
-                }
-                Ok(out)
-            } else {
-                let mut ptr: *mut u8 = std::ptr::null_mut();
-                let mut current_len: u32 = 0;
-                unsafe { buffer.Lock(&mut ptr, None, Some(&mut current_len)) }?;
-                let _unlock = BufferLockGuard(&buffer);
-
-                if ptr.is_null() {
-                    return Err(ClipError::Editor(
-                        "IMFMediaBuffer::Lock returned null pointer".to_string(),
-                    ));
-                }
-                // SAFETY: `IMFMediaBuffer::Lock` succeeded with non-null `ptr` and `current_len` bytes.
-                let slice = unsafe { std::slice::from_raw_parts(ptr, current_len as usize) };
-                bgrx_to_rgba_top_down(slice, width, height, default_stride)
             }
-        };
+            Ok(out)
+        } else {
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut current_len: u32 = 0;
+            unsafe { buffer.Lock(&mut ptr, None, Some(&mut current_len)) }?;
+            let _unlock = BufferLockGuard(&buffer);
+
+            if ptr.is_null() {
+                return Err(ClipError::Editor(
+                    "IMFMediaBuffer::Lock returned null pointer".to_string(),
+                ));
+            }
+            // SAFETY: `IMFMediaBuffer::Lock` succeeded with non-null `ptr` and `current_len` bytes.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, current_len as usize) };
+            let full = bgrx_to_rgba_top_down(slice, coded_w, coded_h, default_stride)?;
+            if crop.offset_x == 0
+                && crop.offset_y == 0
+                && crop.width == coded_w
+                && crop.height == coded_h
+            {
+                return Ok(full);
+            }
+            let src_row_bytes = coded_w as usize * 4;
+            let dst_row_bytes = crop.width as usize * 4;
+            let x_off = crop.offset_x as usize * 4;
+            let mut out = vec![0u8; dst_row_bytes * crop.height as usize];
+            for y in 0..crop.height as usize {
+                let src_start = (crop.offset_y as usize + y) * src_row_bytes + x_off;
+                out[y * dst_row_bytes..(y + 1) * dst_row_bytes]
+                    .copy_from_slice(&full[src_start..src_start + dst_row_bytes]);
+            }
+            Ok(out)
+        }
+    };
 
     let decode_at = |seek_secs: f64| -> Result<Option<(u32, u32, Vec<u8>)>> {
         let target_hns = secs_to_hns(seek_secs);
@@ -328,10 +367,12 @@ fn extract_preview_windows_mf(
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos) };
 
         let mut cur_type = unsafe { reader.GetCurrentMediaType(video_stream) }?;
-        let (mut width, mut height) = unpack_u64(unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }?);
+        let (mut coded_w, mut coded_h) =
+            unpack_u64(unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }?);
+        let mut crop = query_mf_video_crop(&cur_type, coded_w, coded_h);
         let mut default_stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
             .map(|v| v as i32)
-            .unwrap_or((width * 4) as i32);
+            .unwrap_or((coded_w * 4) as i32);
 
         // `SetCurrentPosition` snaps to the nearest preceding keyframe; advance within the
         // GOP until `sample_ts_hns >= target_hns` (bounded so scrubbing stays responsive).
@@ -356,11 +397,12 @@ fn extract_preview_windows_mf(
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
                 cur_type = unsafe { reader.GetCurrentMediaType(video_stream) }?;
                 let dims = unpack_u64(unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }?);
-                width = dims.0;
-                height = dims.1;
+                coded_w = dims.0;
+                coded_h = dims.1;
+                crop = query_mf_video_crop(&cur_type, coded_w, coded_h);
                 default_stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
                     .map(|v| v as i32)
-                    .unwrap_or((width * 4) as i32);
+                    .unwrap_or((coded_w * 4) as i32);
             }
 
             if let Some(s) = sample {
@@ -377,8 +419,8 @@ fn extract_preview_windows_mf(
 
         match chosen_sample {
             Some(sample) => {
-                let rgba = decode_sample_rgba(&sample, width, height, default_stride)?;
-                Ok(Some((width, height, rgba)))
+                let rgba = decode_sample_rgba(&sample, coded_w, coded_h, crop, default_stride)?;
+                Ok(Some((crop.width, crop.height, rgba)))
             }
             None => Ok(None),
         }
@@ -425,10 +467,9 @@ fn extract_preview_windows_mf(
 }
 
 // ============================================================================
-// Non-Windows Single-Frame Seek Extractor (`ffmpeg` -> `image`)
+// Single-Frame Seek Extractor (`ffmpeg` -> `image`; used on non-Windows & WebM)
 // ============================================================================
 
-#[cfg(not(target_os = "windows"))]
 fn extract_preview_ffmpeg(
     video_path: &Path,
     timestamp_secs: f64,
@@ -445,7 +486,15 @@ fn extract_preview_ffmpeg(
 
     let run_decode = |seek_secs: f64| -> Result<Vec<u8>> {
         let scale_filter = format!("scale='min({max_width},iw)':-2");
-        let output = Command::new(&ffmpeg)
+        let mut cmd = Command::new(&ffmpeg);
+        cliprs_common::force_english_locale(&mut cmd);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd
             .args(["-v", "error"])
             .arg("-ss")
             .arg(format!("{seek_secs:.6}"))

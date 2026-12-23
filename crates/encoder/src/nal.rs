@@ -116,6 +116,7 @@ impl<'a> AnnexBNal<'a> {
                 self.hevc_nal_type(),
                 Some(hevc::NAL_VPS | hevc::NAL_SPS | hevc::NAL_PPS)
             ),
+            VideoCodec::Av1 => false,
         }
     }
 
@@ -128,6 +129,7 @@ impl<'a> AnnexBNal<'a> {
                 self.hevc_nal_type(),
                 Some(hevc::NAL_IDR_W_RADL | hevc::NAL_IDR_N_LP)
             ),
+            VideoCodec::Av1 => false,
         }
     }
 
@@ -140,6 +142,7 @@ impl<'a> AnnexBNal<'a> {
                 Some(h264::NAL_SLICE..=h264::NAL_IDR_SLICE)
             ),
             VideoCodec::Hevc => matches!(self.hevc_nal_type(), Some(0..=31)),
+            VideoCodec::Av1 => false,
         }
     }
 
@@ -149,6 +152,7 @@ impl<'a> AnnexBNal<'a> {
         match codec {
             VideoCodec::H264 => matches!(self.h264_nal_type(), Some(h264::NAL_AUD)),
             VideoCodec::Hevc => matches!(self.hevc_nal_type(), Some(hevc::NAL_AUD)),
+            VideoCodec::Av1 => false,
         }
     }
 
@@ -164,6 +168,7 @@ impl<'a> AnnexBNal<'a> {
         match codec {
             VideoCodec::H264 => self.data.get(1).is_some_and(|b| (b & 0x80) != 0),
             VideoCodec::Hevc => self.data.get(2).is_some_and(|b| (b & 0x80) != 0),
+            VideoCodec::Av1 => false,
         }
     }
 
@@ -185,6 +190,7 @@ impl<'a> AnnexBNal<'a> {
                         | hevc::NAL_PREFIX_SEI
                 )
             ),
+            VideoCodec::Av1 => false,
         }
     }
 }
@@ -324,15 +330,75 @@ pub fn extract_parameter_sets(codec: VideoCodec, data: &[u8]) -> Option<Bytes> {
             }
             Some(out.freeze())
         }
+        VideoCodec::Av1 => None,
     }
 }
 
-/// Returns `true` if `data` contains an IDR keyframe NAL unit for `codec`.
+/// Returns `true` if `data` contains a keyframe unit for `codec`.
 ///
 /// - H.264: NAL unit type 5 (`IDR`).
 /// - HEVC: NAL unit type 19 (`IDR_W_RADL`) or 20 (`IDR_N_LP`).
+/// - AV1: contains an `OBU_SEQUENCE_HEADER` (type 1) or a key-frame header.
 pub fn contains_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
+    if codec == VideoCodec::Av1 {
+        return av1_obu_contains_keyframe(data);
+    }
     iter_annex_b_nals(data).any(|nal| nal.is_idr(codec))
+}
+
+fn av1_obu_contains_keyframe(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let hdr = data[pos];
+        pos += 1;
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_extension = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        if has_extension {
+            if pos >= data.len() {
+                break;
+            }
+            pos += 1;
+        }
+        let obu_size = if has_size {
+            let mut val: usize = 0;
+            let mut shift = 0u32;
+            let mut found_end = false;
+            while pos < data.len() && shift <= 28 {
+                let b = data[pos];
+                pos += 1;
+                val |= usize::from(b & 0x7F) << shift;
+                if (b & 0x80) == 0 {
+                    found_end = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if !found_end {
+                break;
+            }
+            val
+        } else {
+            data.len().saturating_sub(pos)
+        };
+        if obu_type == 1 {
+            // OBU_SEQUENCE_HEADER precedes random-access keyframes in AV1 streams.
+            return true;
+        }
+        if matches!(obu_type, 3 | 6) && pos < data.len() {
+            // OBU_FRAME_HEADER (3) or OBU_FRAME (6): bit 7 = show_existing_frame (0),
+            // bits 6..5 = frame_type (0 == KEY_FRAME).
+            let b = data[pos];
+            if (b & 0xE0) == 0x00 {
+                return true;
+            }
+        }
+        let Some(next) = pos.checked_add(obu_size) else {
+            break;
+        };
+        pos = next;
+    }
+    false
 }
 
 /// Normalize an Annex-B bitstream so every NAL unit is prefixed with a 4-byte
@@ -414,6 +480,7 @@ impl ParameterSetCache {
                     }
                     _ => {}
                 },
+                VideoCodec::Av1 => {}
             }
         }
 
@@ -453,6 +520,7 @@ impl ParameterSetCache {
                     self.cached = Some(out.freeze());
                 }
             }
+            VideoCodec::Av1 => {}
         }
     }
 }

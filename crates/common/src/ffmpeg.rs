@@ -17,6 +17,15 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Force English (`C` / POSIX) diagnostic messages on spawned external tools (`ffmpeg`,
+/// `ffprobe`, `pactl`, `parec`, etc.) so CLI errors never appear in a localized OS language.
+pub fn force_english_locale(cmd: &mut Command) -> &mut Command {
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env("LC_MESSAGES", "C")
+}
 
 #[cfg(not(windows))]
 const UNIX_FFMPEG_FALLBACKS: &[&str] = &[

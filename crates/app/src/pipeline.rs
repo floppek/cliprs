@@ -16,8 +16,8 @@ use cliprs_audio::{AudioEngineOptions, MultiTrackAudioEngine, SharedMediaClock};
 use cliprs_buffer::{BufferStats, ClipExporter, ExportReport, PushOutcome, ReplayRingBuffer};
 use cliprs_capture::{create_capture_context, sanitize_tag_for_filename};
 use cliprs_common::{
-    AppConfig, AudioTrackKind, CaptureBackend, CaptureTarget, ClipError, EncodedAudioPacket,
-    EncodedVideoPacket, Result,
+    AppConfig, AudioCodec, AudioTrackKind, CaptureBackend, CaptureTarget, ClipError,
+    EncodedAudioPacket, EncodedVideoPacket, Result,
 };
 use cliprs_encoder::create_video_encoder_with_preset;
 use crossbeam_channel::{bounded, Receiver};
@@ -86,6 +86,7 @@ pub struct RecordingPipeline {
     filename_counters: Mutex<HashMap<String, u32>>,
     game_in_focus: bool,
     target_game_pid: Option<u32>,
+    target_game_hwnd: Option<isize>,
     audio_engine: Arc<Mutex<Option<MultiTrackAudioEngine>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -111,6 +112,7 @@ impl RecordingPipeline {
             filename_counters: Mutex::new(HashMap::new()),
             game_in_focus: false,
             target_game_pid: None,
+            target_game_hwnd: None,
             audio_engine: Arc::new(Mutex::new(None)),
             worker: None,
         })
@@ -136,11 +138,18 @@ impl RecordingPipeline {
             GameStarted(win) | GameChanged { current: win, .. } => Some(win),
             GameStopped(_) => None,
         };
+        let incoming_pid = game.as_ref().map(|win| win.pid).filter(|pid| *pid != 0);
+        let incoming_hwnd = game.as_ref().map(|win| win.hwnd).filter(|hwnd| *hwnd != 0);
+        let same_running_game = self.is_running()
+            && incoming_pid.is_some()
+            && incoming_pid == self.target_game_pid
+            && (incoming_hwnd.is_none() || incoming_hwnd == self.target_game_hwnd);
         self.game_in_focus = game.is_some();
         if self.config.games_only() {
             // Freeze the last replay so Save still works after switching to Cliprs.
             if self.waiting_for_game() {
                 self.set_target_game_pid(None);
+                self.target_game_hwnd = None;
                 let result = self.stop();
                 let mut metrics = self.metrics.lock();
                 if metrics.capture_fallback_reason.is_some() {
@@ -149,13 +158,16 @@ impl RecordingPipeline {
                 }
                 return result;
             }
-            // A new foreground session must never inherit another game's frames or audio.
-            let stopped = self.stop();
-            self.ring_buffer.clear();
-            *self.metrics.lock() = SharedPipelineMetrics::default();
-            stopped?;
+            if !same_running_game {
+                // A new foreground session must never inherit another game's frames or audio.
+                let stopped = self.stop();
+                self.ring_buffer.clear();
+                *self.metrics.lock() = SharedPipelineMetrics::default();
+                stopped?;
+            }
         }
-        self.set_target_game_pid(game.as_ref().map(|win| win.pid).filter(|pid| *pid != 0));
+        self.set_target_game_pid(incoming_pid);
+        self.target_game_hwnd = incoming_hwnd;
         self.set_active_game_tag(game.map(|win| win.game_tag));
         if !paused && !self.is_running() {
             self.start()?;
@@ -210,6 +222,12 @@ impl RecordingPipeline {
             } else {
                 CaptureTarget::AutoGame
             };
+        }
+        #[cfg(target_os = "windows")]
+        if config.games_only() && config.capture.target == CaptureTarget::AutoGame {
+            if let Some(hwnd) = self.target_game_hwnd {
+                config.capture.target = CaptureTarget::WindowHwnd(hwnd);
+            }
         }
         // Encode once at the storage rate. Saving only muxes the existing packets.
         config.encoder.bitrate_kbps = self.config.video_bitrate_kbps();
@@ -485,13 +503,14 @@ impl RecordingPipeline {
             counters.retain(|k, _| k.starts_with(stamp));
         }
 
+        let ext = self.config.encoder.codec.container_ext();
         let mut seq = counters.get(&base_stem).copied().unwrap_or(0);
         loop {
             seq = seq.saturating_add(1);
             let filename = if seq == 1 {
-                format!("{base_stem}.mp4")
+                format!("{base_stem}.{ext}")
             } else {
-                format!("{base_stem}-{seq}.mp4")
+                format!("{base_stem}-{seq}.{ext}")
             };
             let candidate = self.config.output_dir.join(&filename);
             let part_candidate = self.config.output_dir.join(format!("{filename}.part"));
@@ -518,7 +537,15 @@ fn start_audio(
     running: &AtomicBool,
     audio_engine: &Mutex<Option<MultiTrackAudioEngine>>,
 ) {
-    let mut audio_opts = AudioEngineOptions::new(config.audio.clone(), shared_clock.clone());
+    let mut audio_config = config.audio.clone();
+    if config.encoder.codec.is_webm() && audio_config.codec != AudioCodec::Opus {
+        tracing::info!(
+            video_codec = %config.encoder.codec,
+            "switching effective audio codec to Opus for WebM export"
+        );
+        audio_config.codec = AudioCodec::Opus;
+    }
+    let mut audio_opts = AudioEngineOptions::new(audio_config, shared_clock.clone());
     audio_opts.target_game_pid = target_game_pid;
     audio_opts.force_synthetic = config.capture.target == CaptureTarget::TestPattern;
 
@@ -964,7 +991,11 @@ mod tests {
             .start()
             .expect("start must recover after exited worker handle");
         assert!(pipeline.is_running());
-        thread::sleep(Duration::from_millis(400));
+        // Hardware MFT init on Windows can take ~750 ms on a cold start; poll generously.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pipeline.stats().captured_frames == 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
         assert!(pipeline.stats().captured_frames > 0);
         pipeline.stop().expect("stop recovered pipeline");
         assert!(!pipeline.is_running());

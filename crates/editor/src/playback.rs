@@ -60,9 +60,15 @@ pub struct TimedPreviewFrame {
 ///
 /// Seek once via [`ContinuousVideoDecoder::open`] and pull consecutive frames with
 /// [`ContinuousVideoDecoder::next_frame`] without per-frame startup or seek overhead.
+#[cfg(target_os = "windows")]
+enum VideoDecoderInner {
+    WindowsMf(windows_impl::WindowsVideoDecoder),
+    Ffmpeg(ffmpeg_impl::FfmpegVideoDecoder),
+}
+
 pub struct ContinuousVideoDecoder {
     #[cfg(target_os = "windows")]
-    inner: windows_impl::WindowsVideoDecoder,
+    inner: VideoDecoderInner,
     #[cfg(not(target_os = "windows"))]
     inner: ffmpeg_impl::FfmpegVideoDecoder,
 }
@@ -103,13 +109,30 @@ impl ContinuousVideoDecoder {
 
         #[cfg(target_os = "windows")]
         {
-            let inner = windows_impl::WindowsVideoDecoder::open(
-                path,
-                start_secs,
-                max_width,
-                effective_fps,
-            )?;
-            Ok(Self { inner })
+            if crate::webm_probe::is_webm_path(path) {
+                let (out_width, out_height) =
+                    compute_preview_dimensions(probe.width, probe.height, max_width)?;
+                let inner = ffmpeg_impl::FfmpegVideoDecoder::open(
+                    path,
+                    start_secs,
+                    out_width,
+                    out_height,
+                    effective_fps,
+                )?;
+                Ok(Self {
+                    inner: VideoDecoderInner::Ffmpeg(inner),
+                })
+            } else {
+                let inner = windows_impl::WindowsVideoDecoder::open(
+                    path,
+                    start_secs,
+                    max_width,
+                    effective_fps,
+                )?;
+                Ok(Self {
+                    inner: VideoDecoderInner::WindowsMf(inner),
+                })
+            }
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -129,21 +152,45 @@ impl ContinuousVideoDecoder {
 
     /// Decode and return the next sequential preview frame, or `Ok(None)` upon reaching EOF.
     pub fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
+        #[cfg(target_os = "windows")]
+        match &mut self.inner {
+            VideoDecoderInner::WindowsMf(d) => d.next_frame(),
+            VideoDecoderInner::Ffmpeg(d) => d.next_frame(),
+        }
+        #[cfg(not(target_os = "windows"))]
         self.inner.next_frame()
     }
 
     /// Output pixel dimensions `(width, height)` of frames yielded by this decoder.
     pub fn dimensions(&self) -> (u32, u32) {
+        #[cfg(target_os = "windows")]
+        match &self.inner {
+            VideoDecoderInner::WindowsMf(d) => d.dimensions(),
+            VideoDecoderInner::Ffmpeg(d) => d.dimensions(),
+        }
+        #[cfg(not(target_os = "windows"))]
         self.inner.dimensions()
     }
 
     /// Effective output frame rate (frames per second) negotiated for this stream.
     pub fn effective_fps(&self) -> f64 {
+        #[cfg(target_os = "windows")]
+        match &self.inner {
+            VideoDecoderInner::WindowsMf(d) => d.effective_fps(),
+            VideoDecoderInner::Ffmpeg(d) => d.effective_fps(),
+        }
+        #[cfg(not(target_os = "windows"))]
         self.inner.effective_fps()
     }
 
     /// Requested playback start offset on the clip timeline (seconds).
     pub fn start_secs(&self) -> f64 {
+        #[cfg(target_os = "windows")]
+        match &self.inner {
+            VideoDecoderInner::WindowsMf(d) => d.start_secs(),
+            VideoDecoderInner::Ffmpeg(d) => d.start_secs(),
+        }
+        #[cfg(not(target_os = "windows"))]
         self.inner.start_secs()
     }
 }
@@ -459,6 +506,15 @@ pub fn decode_clip_audio_tracks(path: &Path) -> Result<DecodedAudioTracks> {
             "audio clip '{}' does not exist",
             path.display()
         )));
+    }
+
+    if crate::webm_probe::is_webm_path(path) {
+        let probe = probe_clip(path)?;
+        if probe.audio_tracks.is_empty() {
+            return Ok(DecodedAudioTracks::empty());
+        }
+        let leading_delays_us = vec![0i64; probe.audio_tracks.len()];
+        return ffmpeg_impl::decode_audio_tracks_ffmpeg(path, &leading_delays_us);
     }
 
     let demuxed = parse_mp4(path)?;
@@ -783,7 +839,8 @@ mod windows_impl {
     };
     use crate::thumbnail::{bgrx_to_rgba_top_down, PreviewFrame};
     use crate::windows_mf::{
-        hns_to_secs, path_to_wide_null, secs_to_hns, unpack_u64, ComGuard, MfSessionGuard,
+        hns_to_secs, path_to_wide_null, query_mf_video_crop, secs_to_hns, unpack_u64, ComGuard,
+        MfSessionGuard, MfVideoCrop,
     };
 
     /// Thread-agnostic process-wide COM MTA guard backed by `CoIncrementMTAUsage` /
@@ -828,8 +885,9 @@ mod windows_impl {
     pub(super) struct WindowsVideoDecoder {
         reader: IMFSourceReader,
         video_stream: u32,
-        src_width: u32,
-        src_height: u32,
+        coded_width: u32,
+        coded_height: u32,
+        crop: MfVideoCrop,
         out_width: u32,
         out_height: u32,
         max_width: u32,
@@ -895,13 +953,14 @@ mod windows_impl {
             }
 
             let cur_type = unsafe { reader.GetCurrentMediaType(video_stream) }?;
-            let (src_width, src_height) =
+            let (coded_width, coded_height) =
                 unpack_u64(unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }?);
+            let crop = query_mf_video_crop(&cur_type, coded_width, coded_height);
             let default_stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
                 .map(|v| v as i32)
-                .unwrap_or((src_width * 4) as i32);
+                .unwrap_or((coded_width * 4) as i32);
             let (out_width, out_height) =
-                compute_preview_dimensions(src_width, src_height, max_width)?;
+                compute_preview_dimensions(crop.width, crop.height, max_width)?;
 
             let start_hns = secs_to_hns(start_secs);
             if start_hns > 0 {
@@ -917,8 +976,9 @@ mod windows_impl {
             Ok(Self {
                 reader,
                 video_stream,
-                src_width,
-                src_height,
+                coded_width,
+                coded_height,
+                crop,
                 out_width,
                 out_height,
                 max_width,
@@ -975,12 +1035,17 @@ mod windows_impl {
                 if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
                     let cur_type = unsafe { self.reader.GetCurrentMediaType(self.video_stream) }?;
                     let (w, h) = unpack_u64(unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }?);
-                    self.src_width = w;
-                    self.src_height = h;
+                    self.coded_width = w;
+                    self.coded_height = h;
+                    self.crop = query_mf_video_crop(&cur_type, w, h);
                     self.default_stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
                         .map(|v| v as i32)
                         .unwrap_or((w * 4) as i32);
-                    let (ow, oh) = compute_preview_dimensions(w, h, self.max_width)?;
+                    let (ow, oh) = compute_preview_dimensions(
+                        self.crop.width,
+                        self.crop.height,
+                        self.max_width,
+                    )?;
                     self.out_width = ow;
                     self.out_height = oh;
                 }
@@ -1027,19 +1092,21 @@ mod windows_impl {
         ) -> Result<TimedPreviewFrame> {
             let rgba = decode_mf_sample_rgba(
                 sample,
-                self.src_width,
-                self.src_height,
+                self.coded_width,
+                self.coded_height,
+                self.crop,
                 self.default_stride,
             )?;
 
-            let frame = if self.src_width == self.out_width && self.src_height == self.out_height {
+            let frame = if self.crop.width == self.out_width && self.crop.height == self.out_height
+            {
                 PreviewFrame {
                     width: self.out_width,
                     height: self.out_height,
                     rgba,
                 }
             } else {
-                let img = RgbaImage::from_raw(self.src_width, self.src_height, rgba).ok_or_else(
+                let img = RgbaImage::from_raw(self.crop.width, self.crop.height, rgba).ok_or_else(
                     || {
                         ClipError::Editor(
                             "failed to wrap decoded MF RGBA frame for resize".to_string(),
@@ -1063,13 +1130,15 @@ mod windows_impl {
 
     fn decode_mf_sample_rgba(
         sample: &IMFSample,
-        width: u32,
-        height: u32,
+        coded_width: u32,
+        coded_height: u32,
+        crop: MfVideoCrop,
         default_stride: i32,
     ) -> Result<Vec<u8>> {
-        if width == 0 || height == 0 {
+        if coded_width == 0 || coded_height == 0 || crop.width == 0 || crop.height == 0 {
             return Err(ClipError::Editor(format!(
-                "decoded MF video frame has zero dimensions ({width}x{height})"
+                "decoded MF video frame has zero dimensions (coded {coded_width}x{coded_height}, crop {}x{})",
+                crop.width, crop.height
             )));
         }
 
@@ -1086,25 +1155,36 @@ mod windows_impl {
                     "IMF2DBuffer::Lock2D returned null scanline pointer".to_string(),
                 ));
             }
-            let w = width as usize;
-            let h = height as usize;
-            let row_bytes = w
+            let min_coded_row_bytes = (coded_width as usize)
                 .checked_mul(4)
                 .ok_or_else(|| ClipError::Editor("frame width overflow".to_string()))?;
-            if (pitch.unsigned_abs() as usize) < row_bytes {
+            if (pitch.unsigned_abs() as usize) < min_coded_row_bytes {
                 return Err(ClipError::Editor(format!(
-                    "IMF2DBuffer::Lock2D pitch {pitch} smaller than row width {row_bytes}"
+                    "IMF2DBuffer::Lock2D pitch {pitch} smaller than coded row width {min_coded_row_bytes}"
                 )));
             }
+
+            let w = crop.width as usize;
+            let h = crop.height as usize;
+            let row_bytes = w
+                .checked_mul(4)
+                .ok_or_else(|| ClipError::Editor("crop width overflow".to_string()))?;
+            let x_byte_off = (crop.offset_x as usize)
+                .checked_mul(4)
+                .ok_or_else(|| ClipError::Editor("crop offset overflow".to_string()))?;
 
             let total_bytes = row_bytes
                 .checked_mul(h)
                 .ok_or_else(|| ClipError::Editor("frame buffer size overflow".to_string()))?;
             let mut out = vec![0u8; total_bytes];
             for y in 0..h {
-                // SAFETY: `IMF2DBuffer::Lock2D` succeeded, `scanline0` is non-null, and
-                // `|pitch| >= width * 4`, guaranteeing `row_bytes` readable bytes per row.
-                let row_ptr = unsafe { scanline0.offset((y as isize) * (pitch as isize)) };
+                // SAFETY: `IMF2DBuffer::Lock2D` succeeded, `scanline0` is non-null,
+                // `|pitch| >= coded_width * 4`, and `crop` is clamped within `(coded_width, coded_height)`.
+                let row_ptr = unsafe {
+                    scanline0
+                        .offset(((crop.offset_y as usize + y) as isize) * (pitch as isize))
+                        .add(x_byte_off)
+                };
                 let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
                 let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
                 for (s, d) in src_row
@@ -1133,7 +1213,24 @@ mod windows_impl {
             }
             // SAFETY: `IMFMediaBuffer::Lock` succeeded with non-null `ptr` and `current_len` bytes.
             let slice = unsafe { std::slice::from_raw_parts(ptr, current_len as usize) };
-            bgrx_to_rgba_top_down(slice, width, height, default_stride)
+            let full = bgrx_to_rgba_top_down(slice, coded_width, coded_height, default_stride)?;
+            if crop.offset_x == 0
+                && crop.offset_y == 0
+                && crop.width == coded_width
+                && crop.height == coded_height
+            {
+                return Ok(full);
+            }
+            let src_row_bytes = coded_width as usize * 4;
+            let dst_row_bytes = crop.width as usize * 4;
+            let x_off = crop.offset_x as usize * 4;
+            let mut out = vec![0u8; dst_row_bytes * crop.height as usize];
+            for y in 0..crop.height as usize {
+                let src_start = (crop.offset_y as usize + y) * src_row_bytes + x_off;
+                out[y * dst_row_bytes..(y + 1) * dst_row_bytes]
+                    .copy_from_slice(&full[src_start..src_start + dst_row_bytes]);
+            }
+            Ok(out)
         }
     }
 
@@ -1229,6 +1326,9 @@ mod windows_impl {
         encoding: AudioSampleEncoding,
         resampler: StereoResampler48k,
         scratch: Vec<f32>,
+        /// Minimum start delay from MP4 `elst` edit list (microseconds). Windows MF Source Reader
+        /// drops empty-edit start offsets on audio tracks, so we preserve them explicitly.
+        min_start_delay_us: i64,
         started: bool,
         truncated: bool,
         samples: Vec<f32>,
@@ -1237,6 +1337,15 @@ mod windows_impl {
     pub(super) fn decode_audio_tracks_mf(path: &Path) -> Result<DecodedAudioTracks> {
         let _com = ComGuard::init_mta()?;
         let _mf = MfSessionGuard::new()?;
+
+        let elst_delays_us: Vec<i64> = crate::demux::parse_mp4(path)
+            .map(|m| {
+                m.audio_tracks
+                    .iter()
+                    .map(|t| t.samples.first().map_or(0, |s| s.pts_us.max(0)))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut attrs: Option<IMFAttributes> = None;
         unsafe { MFCreateAttributes(&mut attrs, 1) }
@@ -1332,6 +1441,7 @@ mod windows_impl {
                             negotiated.channels,
                         ),
                         scratch: Vec::new(),
+                        min_start_delay_us: elst_delays_us.get(logical_idx).copied().unwrap_or(0),
                         started: false,
                         truncated: false,
                         samples: Vec::new(),
@@ -1397,11 +1507,13 @@ mod windows_impl {
 
             if !acc.started {
                 acc.started = true;
-                if timestamp_hns > 0 {
+                let mf_delay_us = (timestamp_hns / 10).max(0);
+                let effective_delay_us = mf_delay_us.max(acc.min_start_delay_us);
+                if effective_delay_us > 0 {
                     let delay_frames =
-                        ((timestamp_hns as u128 * u128::from(PREVIEW_AUDIO_SAMPLE_RATE)
-                            + 5_000_000)
-                            / 10_000_000)
+                        ((effective_delay_us as u128 * u128::from(PREVIEW_AUDIO_SAMPLE_RATE)
+                            + 500_000)
+                            / 1_000_000)
                             .min(MAX_PREVIEW_AUDIO_FRAMES as u128) as usize;
                     acc.samples
                         .resize(delay_frames * usize::from(PREVIEW_AUDIO_CHANNELS), 0.0);
@@ -1458,7 +1570,6 @@ mod windows_impl {
 // Non-Windows Persistent FFmpeg Implementation (macOS / Linux)
 // ============================================================================
 
-#[cfg(not(target_os = "windows"))]
 mod ffmpeg_impl {
     use std::io::{ErrorKind, Read};
     use std::path::Path;
@@ -1544,6 +1655,13 @@ mod ffmpeg_impl {
             })?;
 
             let mut cmd = Command::new(&ffmpeg);
+            cliprs_common::force_english_locale(&mut cmd);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             cmd.args(["-nostdin", "-v", "error"]);
             if start_secs > 0.0 {
                 cmd.arg("-ss").arg(format!("{start_secs:.6}"));
@@ -1719,6 +1837,13 @@ mod ffmpeg_impl {
         })?;
 
         let mut cmd = Command::new(&ffmpeg);
+        cliprs_common::force_english_locale(&mut cmd);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args(["-nostdin", "-v", "error", "-i"])
             .arg(path)
             .args([

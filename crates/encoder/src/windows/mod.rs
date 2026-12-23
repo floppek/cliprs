@@ -9,13 +9,16 @@ pub mod enumerate;
 pub mod mf_encoder;
 pub mod video_processor;
 
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use cliprs_common::{ClipError, Result, VideoCodec};
 use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::Media::MediaFoundation::{
-    MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFSTARTUP_NOSOCKET, MF_VERSION,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFSTARTUP_NOSOCKET, MF_VERSION,
 };
+use windows::Win32::System::Com::{CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
@@ -25,28 +28,67 @@ pub use enumerate::{available_hardware_encoders, HardwareEncoderInfo};
 pub use mf_encoder::MfVideoEncoder;
 pub use video_processor::GpuVideoProcessor;
 
-/// RAII guard balancing `MFStartup` with `MFShutdown`.
+/// Process-lifetime Media Foundation initialization state.
+///
+/// Repeatedly cycling `MFStartup` -> `MFShutdown` down to refcount 0 tears down `RTWorkQ.dll`
+/// while async hardware MFT callbacks (notably NVIDIA `nvEncMFTH264x.dll`) can still be in
+/// flight, causing intermittent `0xC0000005` crashes in `ntdll.dll`. Keeping MF initialized
+/// for the process lifetime (matching Chromium/OBS) prevents that teardown race.
+static MF_INITIALIZED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
+/// Thread-agnostic RAII guard ensuring the process MTA remains initialized across COM calls
+/// (`MFTEnumEx`, `ActivateObject`, hardware MFTs) even when moved across Rust threads.
+pub(crate) struct MtaUsageGuard {
+    cookie: isize,
+}
+
+impl MtaUsageGuard {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: `CoIncrementMTAUsage` initializes/pins the implicit MTA for the process and
+        // returns an opaque cookie valid to release from any thread via `CoDecrementMTAUsage`.
+        let cookie = unsafe { CoIncrementMTAUsage() }
+            .map_err(|e| ClipError::Encoder(format!("CoIncrementMTAUsage failed: {e}")))?;
+        Ok(Self {
+            cookie: cookie.0 as isize,
+        })
+    }
+}
+
+impl Drop for MtaUsageGuard {
+    fn drop(&mut self) {
+        if self.cookie != 0 {
+            // SAFETY: Paired 1-to-1 with `CoIncrementMTAUsage` above.
+            let _ = unsafe { CoDecrementMTAUsage(CO_MTA_USAGE_COOKIE(self.cookie as *mut c_void)) };
+            self.cookie = 0;
+        }
+    }
+}
+
+/// Guard ensuring COM MTA usage and Media Foundation are initialized.
 ///
 /// Always place this as the *last* field in any owning struct so all Media Foundation
-/// COM objects are released before `MFShutdown` executes.
-pub(crate) struct MfSessionGuard;
+/// COM objects are released before `CoDecrementMTAUsage` executes.
+pub(crate) struct MfSessionGuard {
+    _mta: MtaUsageGuard,
+}
 
 impl MfSessionGuard {
     pub(crate) fn new() -> Result<Self> {
-        // SAFETY: `MFStartup` is reference-counted per process and safe to call multiple times
-        // as long as every successful `MFStartup` is paired with `MFShutdown`.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-            .map_err(|e| ClipError::Encoder(format!("MFStartup failed: {e}")))?;
-        Ok(Self)
+        let mta = MtaUsageGuard::new()?;
+        let res = MF_INITIALIZED.get_or_init(|| {
+            // SAFETY: Called once per process; avoids cycling `RTWorkQ.dll` shutdown across
+            // async hardware encoder lifetimes.
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.map_err(|e| e.to_string())
+        });
+        if let Err(err) = res {
+            return Err(ClipError::Encoder(format!("MFStartup failed: {err}")));
+        }
+        Ok(Self { _mta: mta })
     }
 }
 
-impl Drop for MfSessionGuard {
-    fn drop(&mut self) {
-        // SAFETY: Paired 1-to-1 with a successful `MFStartup` in `MfSessionGuard::new`.
-        let _ = unsafe { MFShutdown() };
-    }
-}
+/// Standard Media Foundation video subtype GUID for AV1 (`FCC('AV01')`).
+const MF_VIDEO_FORMAT_AV1: GUID = GUID::from_u128(0x3130_5641_0000_0010_8000_00AA_0038_9B71);
 
 /// Map `cliprs_common::VideoCodec` to its Media Foundation output subtype GUID.
 #[inline]
@@ -54,6 +96,7 @@ pub(crate) fn codec_to_mf_subtype(codec: VideoCodec) -> GUID {
     match codec {
         VideoCodec::H264 => MFVideoFormat_H264,
         VideoCodec::Hevc => MFVideoFormat_HEVC,
+        VideoCodec::Av1 => MF_VIDEO_FORMAT_AV1,
     }
 }
 

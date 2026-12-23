@@ -1142,6 +1142,11 @@ where
         drop(writer);
         drop(reader);
 
+        // Relocate `moov` before `mdat` (fast-start) in pure Rust since Windows MF's
+        // `MF_MPEG4SINK_MOOV_BEFORE_MDAT` fails `IMFSinkWriter::Finalize` with 0x80070005
+        // on non-fragmented `MFTranscodeContainerType_MPEG4`.
+        ensure_fast_start_mp4(&part_path)?;
+
         let written = fs::metadata(&part_path)?.len();
         Ok(written)
     })();
@@ -1159,6 +1164,260 @@ where
             Err(err)
         }
     }
+}
+
+/// Pure-Rust streaming MP4 fast-start (`ftyp -> moov -> mdat`) box relocator.
+///
+/// Shifts `stco`/`co64` chunk offsets inside `moov` by `+moov.len()` when moving `moov`
+/// ahead of `mdat`. Leaves already fast-start files untouched.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn ensure_fast_start_mp4(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[derive(Clone, Copy)]
+    struct TopBox {
+        offset: u64,
+        len: u64,
+        box_type: [u8; 4],
+    }
+
+    let mut file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut boxes = Vec::new();
+    let mut pos = 0u64;
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr)?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let len = match size32 {
+            0 => file_len - pos,
+            1 => {
+                if pos + 16 > file_len {
+                    break;
+                }
+                let mut ext = [0u8; 8];
+                file.read_exact(&mut ext)?;
+                u64::from_be_bytes(ext)
+            }
+            n => u64::from(n),
+        };
+        if len < 8 || pos.saturating_add(len) > file_len {
+            return Err(ClipError::Editor(format!(
+                "invalid MP4 box size {len} at offset {pos} in '{}'",
+                path.display()
+            )));
+        }
+        boxes.push(TopBox {
+            offset: pos,
+            len,
+            box_type,
+        });
+        pos += len;
+    }
+
+    let Some(moov) = boxes.iter().copied().find(|b| &b.box_type == b"moov") else {
+        return Ok(());
+    };
+    let Some(mdat) = boxes.iter().copied().find(|b| &b.box_type == b"mdat") else {
+        return Ok(());
+    };
+    if moov.offset < mdat.offset {
+        return Ok(());
+    }
+
+    // Insert right after leading `ftyp` (if present) so `ftyp -> moov -> mdat`.
+    let insert_pos = boxes
+        .first()
+        .filter(|b| &b.box_type == b"ftyp")
+        .map_or(0, |b| b.offset + b.len);
+    if moov.offset <= insert_pos {
+        return Ok(());
+    }
+
+    let moov_len_usize = usize::try_from(moov.len).map_err(|_| {
+        ClipError::Editor("MP4 moov atom exceeds addressable memory size".to_string())
+    })?;
+    let mut moov_bytes = vec![0u8; moov_len_usize];
+    file.seek(SeekFrom::Start(moov.offset))?;
+    file.read_exact(&mut moov_bytes)?;
+
+    patch_mp4_chunk_offsets(&mut moov_bytes, moov.len)?;
+
+    let tmp_path = temp_part_mp4_path(path);
+    let copy_res = (|| -> Result<()> {
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, fs::File::create(&tmp_path)?);
+        let mut buf = vec![0u8; 256 * 1024];
+
+        let copy_range = |src: &mut fs::File,
+                          dst: &mut std::io::BufWriter<fs::File>,
+                          buf: &mut [u8],
+                          start: u64,
+                          end: u64|
+         -> Result<()> {
+            src.seek(SeekFrom::Start(start))?;
+            let mut rem = end.saturating_sub(start);
+            while rem > 0 {
+                let want = (rem as usize).min(buf.len());
+                let n = src.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(ClipError::Editor(
+                        "unexpected EOF while relocating MP4 moov atom".to_string(),
+                    ));
+                }
+                dst.write_all(&buf[..n])?;
+                rem -= n as u64;
+            }
+            Ok(())
+        };
+
+        copy_range(&mut file, &mut out, &mut buf, 0, insert_pos)?;
+        out.write_all(&moov_bytes)?;
+        copy_range(&mut file, &mut out, &mut buf, insert_pos, moov.offset)?;
+        copy_range(
+            &mut file,
+            &mut out,
+            &mut buf,
+            moov.offset + moov.len,
+            file_len,
+        )?;
+        out.flush()?;
+        Ok(())
+    })();
+
+    drop(file);
+    match copy_res {
+        Ok(()) => {
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn patch_mp4_chunk_offsets(slice: &mut [u8], shift: u64) -> Result<()> {
+    let mut pos = 0usize;
+    while pos + 8 <= slice.len() {
+        let size32 =
+            u32::from_be_bytes([slice[pos], slice[pos + 1], slice[pos + 2], slice[pos + 3]]);
+        let box_type = [
+            slice[pos + 4],
+            slice[pos + 5],
+            slice[pos + 6],
+            slice[pos + 7],
+        ];
+        let (hdr_len, box_len) = match size32 {
+            0 => (8usize, slice.len() - pos),
+            1 => {
+                if pos + 16 > slice.len() {
+                    return Err(ClipError::Editor(
+                        "truncated MP4 extended box header".into(),
+                    ));
+                }
+                let ext = u64::from_be_bytes([
+                    slice[pos + 8],
+                    slice[pos + 9],
+                    slice[pos + 10],
+                    slice[pos + 11],
+                    slice[pos + 12],
+                    slice[pos + 13],
+                    slice[pos + 14],
+                    slice[pos + 15],
+                ]);
+                let len = usize::try_from(ext)
+                    .map_err(|_| ClipError::Editor("MP4 box size overflow".into()))?;
+                (16usize, len)
+            }
+            n => (8usize, n as usize),
+        };
+        if box_len < hdr_len || pos + box_len > slice.len() {
+            return Err(ClipError::Editor(format!(
+                "corrupt MP4 child box {:?} at offset {pos}",
+                std::str::from_utf8(&box_type).unwrap_or("????")
+            )));
+        }
+
+        let payload = &mut slice[pos + hdr_len..pos + box_len];
+        match &box_type {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" | b"udta"
+            | b"mvex" => {
+                patch_mp4_chunk_offsets(payload, shift)?;
+            }
+            b"meta" => {
+                if payload.len() >= 4 {
+                    patch_mp4_chunk_offsets(&mut payload[4..], shift)?;
+                }
+            }
+            b"stco" => {
+                if payload.len() < 8 {
+                    return Err(ClipError::Editor("truncated stco box".into()));
+                }
+                let count =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                let need = 8usize.saturating_add(count.saturating_mul(4));
+                if payload.len() < need {
+                    return Err(ClipError::Editor("truncated stco entries".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 4;
+                    let old = u64::from(u32::from_be_bytes([
+                        payload[o],
+                        payload[o + 1],
+                        payload[o + 2],
+                        payload[o + 3],
+                    ]));
+                    let new_off = old
+                        .checked_add(shift)
+                        .ok_or_else(|| ClipError::Editor("MP4 stco offset overflow".into()))?;
+                    let new_u32 = u32::try_from(new_off).map_err(|_| {
+                        ClipError::Editor("MP4 stco chunk offset exceeded 4 GiB".into())
+                    })?;
+                    payload[o..o + 4].copy_from_slice(&new_u32.to_be_bytes());
+                }
+            }
+            b"co64" => {
+                if payload.len() < 8 {
+                    return Err(ClipError::Editor("truncated co64 box".into()));
+                }
+                let count =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                let need = 8usize.saturating_add(count.saturating_mul(8));
+                if payload.len() < need {
+                    return Err(ClipError::Editor("truncated co64 entries".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 8;
+                    let old = u64::from_be_bytes([
+                        payload[o],
+                        payload[o + 1],
+                        payload[o + 2],
+                        payload[o + 3],
+                        payload[o + 4],
+                        payload[o + 5],
+                        payload[o + 6],
+                        payload[o + 7],
+                    ]);
+                    let new_off = old
+                        .checked_add(shift)
+                        .ok_or_else(|| ClipError::Editor("MP4 co64 offset overflow".into()))?;
+                    payload[o..o + 8].copy_from_slice(&new_off.to_be_bytes());
+                }
+            }
+            _ => {}
+        }
+
+        pos += box_len;
+    }
+    Ok(())
 }
 
 /// Enumerate concrete 0-based stream indices for the first video stream and all audio streams.
@@ -1255,6 +1514,7 @@ where
     let run_pass =
         |pass_num: u8, progress_offset: f32, progress_span: f32, cb: &mut F| -> Result<()> {
             let mut cmd = Command::new(&ffmpeg);
+            cliprs_common::force_english_locale(&mut cmd);
             cmd.args(["-y", "-v", "error", "-progress", "pipe:1"]);
 
             if let Some((start, end)) = trim_range {
@@ -1405,5 +1665,87 @@ where
             let _ = fs::remove_file(&part_path);
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod faststart_tests {
+    use super::*;
+
+    fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn ensure_fast_start_moves_moov_before_mdat_and_patches_stco_and_co64() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tail_moov.mp4");
+
+        let ftyp = make_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+        let mdat_payload = vec![0xAAu8; 100];
+        let mdat = make_box(b"mdat", &mdat_payload);
+
+        let chunk_start = (ftyp.len() + 8) as u32;
+        let mut stco_payload = Vec::new();
+        stco_payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        stco_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+        stco_payload.extend_from_slice(&chunk_start.to_be_bytes());
+        let stco = make_box(b"stco", &stco_payload);
+
+        let mut co64_payload = Vec::new();
+        co64_payload.extend_from_slice(&0u32.to_be_bytes());
+        co64_payload.extend_from_slice(&1u32.to_be_bytes());
+        co64_payload.extend_from_slice(&u64::from(chunk_start + 50).to_be_bytes());
+        let co64 = make_box(b"co64", &co64_payload);
+
+        let mut stbl_payload = stco;
+        stbl_payload.extend_from_slice(&co64);
+        let moov = make_box(
+            b"moov",
+            &make_box(b"trak", &make_box(b"stbl", &stbl_payload)),
+        );
+
+        let mut file_bytes = ftyp.clone();
+        file_bytes.extend_from_slice(&mdat);
+        file_bytes.extend_from_slice(&moov);
+        fs::write(&path, &file_bytes).expect("write mp4");
+
+        ensure_fast_start_mp4(&path).expect("relocate moov");
+        let after = fs::read(&path).expect("read relocated");
+        assert_eq!(after.len(), file_bytes.len());
+        assert_eq!(&after[ftyp.len() + 4..ftyp.len() + 8], b"moov");
+        let expected_mdat_off = ftyp.len() + moov.len();
+        assert_eq!(
+            &after[expected_mdat_off + 4..expected_mdat_off + 8],
+            b"mdat"
+        );
+
+        // Verify stco and co64 offsets shifted by +moov.len().
+        let shift = moov.len() as u64;
+        let stco_entry_off = ftyp.len() + 8 + 8 + 8 + 8 + 8;
+        let patched_stco = u32::from_be_bytes([
+            after[stco_entry_off],
+            after[stco_entry_off + 1],
+            after[stco_entry_off + 2],
+            after[stco_entry_off + 3],
+        ]);
+        assert_eq!(u64::from(patched_stco), u64::from(chunk_start) + shift);
+
+        let co64_entry_off = stco_entry_off + 4 + 8 + 8;
+        let patched_co64 = u64::from_be_bytes(
+            after[co64_entry_off..co64_entry_off + 8]
+                .try_into()
+                .expect("8 bytes"),
+        );
+        assert_eq!(patched_co64, u64::from(chunk_start + 50) + shift);
+
+        // Calling again is a no-op.
+        ensure_fast_start_mp4(&path).expect("idempotent");
+        assert_eq!(fs::read(&path).expect("re-read"), after);
     }
 }

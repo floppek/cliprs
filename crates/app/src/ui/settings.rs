@@ -10,7 +10,8 @@ use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
     AppConfig, AudioTrackSettings, CaptureTarget, EncoderPreference, HotkeyConfig, NestripAuthMode,
-    NestripConfig, NestripServer, OverlayConfig, OverlayPosition, ResolutionPreset, VideoCodec,
+    NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset, ResolutionPreset,
+    StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
 use egui::{
@@ -181,6 +182,7 @@ pub struct SettingsView {
     audio_enum_error: Option<String>,
     encoders_h264: Vec<EncoderDescriptor>,
     encoders_hevc: Vec<EncoderDescriptor>,
+    encoders_av1: Vec<EncoderDescriptor>,
 
     nestrip_client_secret: String,
     saved_nestrip_client_secret: String,
@@ -206,6 +208,7 @@ impl SettingsView {
 
         let encoders_h264 = available_encoders(VideoCodec::H264);
         let encoders_hevc = available_encoders(VideoCodec::Hevc);
+        let encoders_av1 = available_encoders(VideoCodec::Av1);
 
         let displays = enumerate_displays();
         let output_dir_text = draft.output_dir.to_string_lossy().into_owned();
@@ -223,6 +226,7 @@ impl SettingsView {
             audio_enum_error,
             encoders_h264,
             encoders_hevc,
+            encoders_av1,
 
             nestrip_client_secret: String::new(),
             saved_nestrip_client_secret: String::new(),
@@ -292,12 +296,14 @@ impl SettingsView {
         self.displays = enumerate_displays();
         self.encoders_h264 = available_encoders(VideoCodec::H264);
         self.encoders_hevc = available_encoders(VideoCodec::Hevc);
+        self.encoders_av1 = available_encoders(VideoCodec::Av1);
     }
 
     fn current_codec_encoders(&self) -> &[EncoderDescriptor] {
         match self.draft.encoder.codec {
             VideoCodec::H264 => &self.encoders_h264,
             VideoCodec::Hevc => &self.encoders_hevc,
+            VideoCodec::Av1 => &self.encoders_av1,
         }
     }
 
@@ -649,12 +655,13 @@ impl SettingsView {
     }
 
     fn render_capture_encoder_group(&mut self, ui: &mut Ui) {
-        let est_mb = self.draft.estimated_clip_mb() / 1.048576;
-        let exceeds_cap = est_mb > f64::from(self.draft.buffer.max_memory_mb);
+        let estimate = self.draft.storage_estimate();
+        let est_ram_mib = estimate.ram_mib;
+        let exceeds_cap = estimate.exceeds_ram_cap;
         let memory_desc = if exceeds_cap {
-            format!("Hard RAM limit for replay buffer (est. {est_mb:.1} MB · exceeds cap)")
+            format!("Hard RAM limit for replay buffer (est. {est_ram_mib:.1} MB · exceeds cap)")
         } else {
-            format!("Hard RAM limit for replay buffer (est. {est_mb:.1} MB)")
+            format!("Hard RAM limit for replay buffer (est. {est_ram_mib:.1} MB)")
         };
 
         let detected = self.current_codec_encoders();
@@ -767,6 +774,38 @@ impl SettingsView {
                     );
                     components::settings_divider(ui);
                 }
+                // 0c. One-click quality preset + estimated space readout
+                let active_preset = self.draft.detect_quality_preset();
+                let preset_desc = match active_preset {
+                    Some(p) => p.description(),
+                    None => "Custom — manually tuned resolution, FPS, and bitrate below",
+                };
+                components::settings_row(ui, "Quality preset", Some(preset_desc), |ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                    let mut selected_preset = active_preset;
+                    if components::segmented_control(
+                        ui,
+                        "settings_quality_preset",
+                        &mut selected_preset,
+                        &[
+                            (Some(QualityPreset::Low), "Low"),
+                            (Some(QualityPreset::Medium), "Medium"),
+                            (Some(QualityPreset::High), "High"),
+                            (Some(QualityPreset::Lossless), "Lossless"),
+                        ],
+                    ) {
+                        if let Some(preset) = selected_preset {
+                            self.draft.apply_quality_preset(preset);
+                        }
+                    }
+                    if active_preset.is_none() {
+                        render_mono_code_pill(ui, "Custom");
+                    }
+                });
+                let refreshed_est = self.draft.storage_estimate();
+                render_storage_estimate_strip(ui, &self.draft, &refreshed_est);
+                components::settings_divider(ui);
+
                 // 1. Replay duration
                 components::settings_row(
                     ui,
@@ -797,18 +836,18 @@ impl SettingsView {
                         readout_color,
                     );
 
-                    let mut mem_f32 = (self.draft.buffer.max_memory_mb as f32).clamp(32.0, 256.0);
+                    let mut mem_f32 = (self.draft.buffer.max_memory_mb as f32).clamp(32.0, 512.0);
                     if components::sleek_slider(
                         ui,
                         "settings_memory_cap",
                         &mut mem_f32,
-                        32.0..=256.0,
+                        32.0..=512.0,
                         SLIDER_WIDTH,
                     )
                     .changed()
                     {
                         self.draft.buffer.max_memory_mb =
-                            ((mem_f32 / 8.0).round() as u32 * 8).clamp(32, 256);
+                            ((mem_f32 / 8.0).round() as u32 * 8).clamp(32, 512);
                     }
                 });
                 components::settings_divider(ui);
@@ -860,7 +899,7 @@ impl SettingsView {
                     }),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
-                        let bitrate_mbps = (self.draft.encoder.bitrate_kbps / 1000).clamp(4, 30);
+                        let bitrate_mbps = (self.draft.encoder.bitrate_kbps / 1000).clamp(2, 60);
                         render_mono_readout(ui, &format!("{bitrate_mbps} Mbps"), TEXT_PRIMARY);
 
                         let mut bitrate_f32 = bitrate_mbps as f32;
@@ -868,13 +907,13 @@ impl SettingsView {
                             ui,
                             "settings_video_bitrate",
                             &mut bitrate_f32,
-                            4.0..=30.0,
+                            2.0..=60.0,
                             SLIDER_WIDTH,
                         )
                         .changed()
                         {
                             self.draft.encoder.bitrate_kbps =
-                                bitrate_f32.round().clamp(4.0, 30.0) as u32 * 1000;
+                                bitrate_f32.round().clamp(2.0, 60.0) as u32 * 1000;
                         }
                     },
                 );
@@ -884,13 +923,17 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Video codec",
-                    Some("Hardware bitstream codec"),
+                    Some("H.264 / HEVC export as .mp4 · AV1 exports as .webm"),
                     |ui| {
                         let _ = components::segmented_control(
                             ui,
                             "settings_video_codec",
                             &mut self.draft.encoder.codec,
-                            &[(VideoCodec::H264, "H.264"), (VideoCodec::Hevc, "HEVC")],
+                            &[
+                                (VideoCodec::H264, "H.264"),
+                                (VideoCodec::Hevc, "HEVC"),
+                                (VideoCodec::Av1, "AV1 (WebM)"),
+                            ],
                         );
                     },
                 );
@@ -936,6 +979,7 @@ impl SettingsView {
             self.displays = enumerate_displays();
             self.encoders_h264 = available_encoders(VideoCodec::H264);
             self.encoders_hevc = available_encoders(VideoCodec::Hevc);
+            self.encoders_av1 = available_encoders(VideoCodec::Av1);
         }
     }
 
@@ -2119,6 +2163,66 @@ fn render_hotkey_settings_row(
     changed
 }
 
+fn format_mb_compact(mb: f64) -> String {
+    if mb >= 1000.0 {
+        format!("{:.2} GB", mb / 1000.0)
+    } else if mb >= 100.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+fn render_storage_estimate_strip(ui: &mut Ui, cfg: &AppConfig, est: &StorageEstimate) {
+    let duration_label = format!("Est. clip ({}s)", cfg.buffer.duration_secs);
+    let clip_val = format!("~{}", format_mb_compact(est.clip_mb));
+    let min_val = format!("~{}/min", format_mb_compact(est.mb_per_minute));
+    let ten_val = format!("~{}", format_mb_compact(est.ten_clips_mb));
+    let ram_val = format!("~{:.0} / {} MB", est.ram_mib, cfg.buffer.max_memory_mb);
+    let ram_color = if est.exceeds_ram_cap {
+        STATUS_WARNING
+    } else {
+        TEXT_PRIMARY
+    };
+
+    ui.add_space(SPACE_1);
+    Frame::NONE
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CORNER_SM)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(SPACE_4, SPACE_1);
+                render_estimate_metric(ui, &duration_label, &clip_val, TEXT_PRIMARY);
+                render_estimate_metric(ui, "Per minute", &min_val, TEXT_SECONDARY);
+                render_estimate_metric(ui, "10 clips", &ten_val, TEXT_SECONDARY);
+                render_estimate_metric(ui, "Buffer RAM", &ram_val, ram_color);
+                if cfg.auto_compress {
+                    render_mono_code_pill(ui, "40% auto-compress");
+                }
+            });
+        });
+    ui.add_space(SPACE_2);
+}
+
+fn render_estimate_metric(ui: &mut Ui, label: &str, value: &str, value_color: Color32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(
+            RichText::new(label)
+                .font(font_regular(10.5))
+                .color(TEXT_MUTED),
+        );
+        ui.label(
+            RichText::new(value)
+                .font(font_mono(11.5))
+                .color(value_color),
+        );
+    });
+}
+
 fn render_mono_readout(ui: &mut Ui, text: &str, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(VALUE_READOUT_WIDTH, 20.0), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -3052,5 +3156,104 @@ mod tests {
             )),
             "clicking 'Save & Apply' on sticky bar must emit ApplyConfig"
         );
+    }
+
+    #[test]
+    fn quality_preset_buttons_apply_expected_values_and_render_estimates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let cfg = AppConfig::default();
+        let status = NestripUiStatus::default();
+        let mut view = SettingsView::new(&cfg);
+        view.section = Section::Capture;
+
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+
+        // Render Settings once and locate each preset pill by its label text.
+        let mut preset_rects: Vec<(&str, Rect)> = Vec::new();
+        let mut saw_estimate = false;
+        let run_frame = |view: &mut SettingsView, events: Vec<egui::Event>| -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080.0, 2400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(BG_CANVAS))
+                    .show(ui, |ui| {
+                        let _ = view.show(ui, &cfg, &config_path, &status);
+                    });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let _ = run_frame(&mut view, Vec::new());
+        let out = run_frame(&mut view, Vec::new());
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                let s = t.galley.text();
+                if matches!(s, "Low" | "Medium" | "High" | "Lossless") {
+                    preset_rects.push((
+                        match s {
+                            "Low" => "Low",
+                            "Medium" => "Medium",
+                            "High" => "High",
+                            _ => "Lossless",
+                        },
+                        clipped.shape.visual_bounding_rect(),
+                    ));
+                }
+                if s.contains("Est. clip (30s)") {
+                    saw_estimate = true;
+                }
+            }
+        }
+        assert!(
+            saw_estimate,
+            "Settings must show estimated clip space strip"
+        );
+        for expected in ["Low", "Medium", "High", "Lossless"] {
+            assert!(
+                preset_rects.iter().any(|(label, _)| *label == expected),
+                "missing quality preset button '{expected}'"
+            );
+        }
+
+        // Click each preset and confirm draft config updates immediately.
+        let cases = [
+            ("Low", QualityPreset::Low),
+            ("Medium", QualityPreset::Medium),
+            ("High", QualityPreset::High),
+            ("Lossless", QualityPreset::Lossless),
+        ];
+        for (name, preset) in cases {
+            let pos = preset_rects
+                .iter()
+                .find(|(l, _)| *l == name)
+                .expect("preset rect")
+                .1
+                .center();
+            for pressed in [true, false] {
+                let _ = run_frame(
+                    &mut view,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(view.draft.detect_quality_preset(), Some(preset));
+            assert_eq!(view.draft.capture.resolution, preset.resolution());
+            assert_eq!(view.draft.capture.fps, preset.fps());
+            assert_eq!(view.draft.encoder.bitrate_kbps, preset.bitrate_kbps());
+        }
     }
 }

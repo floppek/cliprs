@@ -8,7 +8,9 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use cliprs_common::{ClipError, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, STILL_ACTIVE,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -17,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -53,6 +56,35 @@ impl Drop for OwnedHandle {
         if !self.0.is_invalid() {
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+}
+
+/// Returns `true` when the previously detected game window or process is still alive
+/// (even if minimized or unfocused after Alt-Tab).
+pub fn is_game_process_alive(pid: u32, hwnd: isize) -> bool {
+    if hwnd != 0 {
+        let handle = HWND(hwnd as *mut c_void);
+        if unsafe { IsWindow(Some(handle)) }.as_bool() {
+            return true;
+        }
+    }
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    match handle {
+        Ok(h) if !h.is_invalid() => {
+            let owned = OwnedHandle(h);
+            let mut exit_code: u32 = 0;
+            if unsafe { GetExitCodeProcess(owned.0, &mut exit_code) }.is_ok() {
+                exit_code == STILL_ACTIVE.0 as u32
+            } else {
+                false
+            }
+        }
+        Ok(_) => false,
+        // Anti-cheat / elevated processes can deny query access while still running.
+        Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
     }
 }
 

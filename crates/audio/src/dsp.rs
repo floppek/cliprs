@@ -119,8 +119,8 @@ impl LinearResampler {
 
         if total_frames < 2 {
             // Single first frame ever seen: store as `prev_frame` and emit at phase 0.
-            for c in 0..ch {
-                let s = sanitize_sample(input[c]);
+            for (c, &sample) in input.iter().enumerate().take(ch) {
+                let s = sanitize_sample(sample);
                 self.prev_frame[c] = s;
                 output.push(s);
             }

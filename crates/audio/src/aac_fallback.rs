@@ -249,7 +249,9 @@ impl AudioEncoder for FfmpegAacEncoder {
         let clamped_bitrate = bitrate_kbps.clamp(32, 512);
         let asc = aac_lc_audio_specific_config(sample_rate, channels)?;
 
-        let mut child = Command::new(&ffmpeg)
+        let mut cmd = Command::new(&ffmpeg);
+        cliprs_common::force_english_locale(&mut cmd);
+        let mut child = cmd
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -704,10 +706,7 @@ pub fn create_audio_encoder(codec: AudioCodec) -> Result<Box<dyn AudioEncoder>> 
             }
         }
         AudioCodec::Pcm => Ok(Box::new(PcmAudioEncoder::new())),
-        AudioCodec::Opus => Err(ClipError::PlatformUnsupported(
-            "Opus audio encoding is not yet supported; select AudioCodec::Aac or AudioCodec::Pcm"
-                .to_string(),
-        )),
+        AudioCodec::Opus => Ok(Box::new(crate::opus_encoder::FfmpegOpusEncoder::new())),
     }
 }
 

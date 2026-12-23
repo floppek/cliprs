@@ -12,6 +12,7 @@ use cliprs::logging::{init_logging, install_panic_hook, log_file_path, show_fata
 use cliprs::single_instance::{acquire_single_instance, SingleInstanceResult};
 
 fn main() -> ExitCode {
+    force_english_ui_language();
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
     let is_cli = should_attach_parent_console(&raw_args);
     let has_console = maybe_attach_parent_console(is_cli);
@@ -101,6 +102,39 @@ where
         }
     }
     false
+}
+
+/// Request en-US (`en-US` / `0x0409`) diagnostic messages for Windows API / COM / Media
+/// Foundation errors across all threads so CLI and log output stay in English regardless of OS
+/// display language.
+fn force_english_ui_language() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Globalization::{
+            SetProcessPreferredUILanguages, SetThreadUILanguage, MUI_LANGUAGE_NAME,
+        };
+        use windows_core::PCWSTR;
+        // Double-NUL-terminated multi-string: "en-US\0\0".
+        let langs: [u16; 7] = [
+            b'e' as u16,
+            b'n' as u16,
+            b'-' as u16,
+            b'U' as u16,
+            b'S' as u16,
+            0,
+            0,
+        ];
+        // SAFETY: Standard Win32 calls selecting en-US for process-wide and main-thread
+        // `FormatMessageW` lookups; harmless no-op if en-US language resources are absent.
+        unsafe {
+            let _ = SetProcessPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                PCWSTR::from_raw(langs.as_ptr()),
+                None,
+            );
+            let _ = SetThreadUILanguage(0x0409);
+        }
+    }
 }
 
 /// Attach to the parent PowerShell/CMD console on Windows release GUI-subsystem builds when CLI

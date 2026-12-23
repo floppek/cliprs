@@ -1368,7 +1368,7 @@ pub fn default_thumbnail_cache_dir() -> PathBuf {
     std::env::temp_dir().join("cliprs").join("thumbnails")
 }
 
-/// Returns `true` when `path` is a normal visible `.mp4` clip file (ignoring hidden/temp `.part` files).
+/// Returns `true` when `path` is a normal visible `.mp4` or `.webm` clip file (ignoring hidden/temp `.part` files).
 pub fn is_indexable_mp4(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -1380,12 +1380,15 @@ pub fn is_indexable_mp4(path: &Path) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".part.mp4") || lower.ends_with(".compress.part.mp4") {
+    if lower.ends_with(".part.mp4")
+        || lower.ends_with(".compress.part.mp4")
+        || lower.ends_with(".part.webm")
+    {
         return false;
     }
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("webm"))
 }
 
 /// Deterministic filename-safe cache key for a clip's 320px PNG thumbnail.
@@ -2138,5 +2141,23 @@ mod tests {
         assert_eq!(updated.metadata.filename, "insane_clutch.mp4");
         assert!(library.find_by_path(&old_path).is_none());
         assert!(library.find_by_path(&new_path).is_some());
+    }
+
+    #[test]
+    fn indexes_mp4_and_webm_while_ignoring_temp_part_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mp4 = dir.path().join("clip.mp4");
+        let webm = dir.path().join("clip.webm");
+        let part_mp4 = dir.path().join("clip.part.mp4");
+        let part_webm = dir.path().join("clip.part.webm");
+        let dot_webm = dir.path().join(".clip.webm");
+        for p in [&mp4, &webm, &part_mp4, &part_webm, &dot_webm] {
+            fs::write(p, b"x").expect("write dummy");
+        }
+        assert!(is_indexable_mp4(&mp4));
+        assert!(is_indexable_mp4(&webm));
+        assert!(!is_indexable_mp4(&part_mp4));
+        assert!(!is_indexable_mp4(&part_webm));
+        assert!(!is_indexable_mp4(&dot_webm));
     }
 }

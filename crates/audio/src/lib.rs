@@ -28,6 +28,7 @@ pub mod dsp;
 pub mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod opus_encoder;
 pub mod synthetic;
 
 #[cfg(target_os = "macos")]
@@ -60,6 +61,7 @@ pub use engine::{
     create_platform_capture_backend, AudioEngineOptions, AudioEngineStats, AudioPacketCallback,
     AudioTrackSpec, MultiTrackAudioEngine,
 };
+pub use opus_encoder::{opus_packet_samples, FfmpegOpusEncoder, OggPacketParser, OPUS_SAMPLE_RATE};
 pub use synthetic::{
     default_frequency_for_track, SilenceAudioCaptureBackend, SyntheticAudioCaptureBackend,
 };

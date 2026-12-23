@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 
 use crate::mp4_muxer::{write_mp4_to_file, MuxStats};
 use crate::ring::ClipSnapshot;
+use crate::webm_muxer::write_webm_to_file;
 
 /// Default bounded export queue depth so rapid save presses never grow RAM unboundedly.
 pub const DEFAULT_EXPORT_QUEUE_CAPACITY: usize = 16;
@@ -175,16 +176,27 @@ fn run_muxer_loop(rx: Receiver<ExportJob>) {
     while let Ok((snapshot, output_path, reply)) = rx.recv() {
         let started = Instant::now();
         let created_at = Utc::now();
-        let outcome = write_mp4_to_file(&snapshot, &output_path).map(|mux_stats| {
+        let use_webm = snapshot.video_codec.is_webm()
+            || output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+        let mux_res = if use_webm {
+            write_webm_to_file(&snapshot, &output_path)
+        } else {
+            write_mp4_to_file(&snapshot, &output_path)
+        };
+        let outcome = mux_res.map(|mux_stats| {
             let elapsed = started.elapsed();
             let metadata = build_clip_metadata(&snapshot, &output_path, &mux_stats, created_at);
             tracing::info!(
                 path = %output_path.display(),
+                container = if use_webm { "webm" } else { "mp4" },
                 bytes = mux_stats.bytes_written,
                 video_samples = mux_stats.video_samples,
                 audio_tracks = mux_stats.audio_tracks,
                 elapsed_ms = elapsed.as_millis() as u64,
-                "exported replay clip to MP4"
+                "exported replay clip"
             );
             ExportReport {
                 output_path: output_path.clone(),

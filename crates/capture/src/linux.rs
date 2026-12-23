@@ -21,6 +21,9 @@ pub fn x11_session() -> bool {
             |s| s != "wayland",
         )
 }
+pub fn is_game_process_alive(pid: u32, _hwnd: isize) -> bool {
+    pid != 0 && Path::new(&format!("/proc/{pid}")).exists()
+}
 pub fn detect(allowlist: &[String]) -> Option<CapturedWindowInfo> {
     if !x11_session() {
         return None;
@@ -184,6 +187,7 @@ impl CaptureBackend for LinuxCapture {
                 "python3"
             };
             let mut command = Command::new(python);
+            cliprs_common::force_english_locale(&mut command);
             command.args([
                 "-I",
                 "-c",
@@ -219,6 +223,7 @@ impl CaptureBackend for LinuxCapture {
             find_ffmpeg()
                 .ok_or_else(|| ClipError::Capture("Install FFmpeg with x11grab support".into()))?,
         );
+        cliprs_common::force_english_locale(&mut cmd);
         cmd.args([
             "-nostdin",
             "-loglevel",

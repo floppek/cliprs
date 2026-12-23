@@ -1,6 +1,6 @@
 # cliprs
 
-**A lightweight, zero-login, zero-telemetry native Rust game clipper and instant-replay recorder (`v0.3.0`).**
+**A lightweight, zero-login, zero-telemetry native Rust game clipper and instant-replay recorder (`v0.3.1`).**
 
 `cliprs` is an open-source alternative to Medal.tv and Outplayed built in Rust with a native `egui`/`eframe` interface — no Electron, no WebView, no mandatory cloud account, no ads, and **zero disk writes while buffering**.
 
@@ -8,7 +8,7 @@
 
 ## UI Preview
 
-Real screenshots captured from the current `v0.3.0` desktop UI via `cargo run -p cliprs --example ui_preview` using synthetic test clips:
+Real screenshots captured from the desktop UI via `cargo run -p cliprs --example ui_preview` using synthetic test clips:
 
 | Clip Library | Clip Editor & Trimmer | Settings |
 | --- | --- | --- |
@@ -21,28 +21,30 @@ Real screenshots captured from the current `v0.3.0` desktop UI via `cargo run -p
 | Platform | Video & Audio Stack | Current Verification Status |
 | --- | --- | --- |
 | **macOS** (13+, Apple Silicon / Intel) | **ScreenCaptureKit** (`SCStream` video + system audio) with **AVFoundation** fallback; **VideoToolbox** / `libx264` encoding via FFmpeg; CoreAudio microphone (`cpal`) + pure-Rust RNNoise; `.app` bundle & `--local` signing | Unit/integration test suite, synthetic MP4 capture/trim/compress smoke tests, and native GUI preview verified on Apple Silicon. Live Screen Recording capture & real games require user-granted TCC permission and manual testing. |
-| **Windows 10 / 11** (`x86_64-pc-windows-msvc`) | **Windows Graphics Capture (WGC)** + D3D11 zero-copy GPU scaling (`BGRA → NV12`); Media Foundation hardware MFT (**NVENC / AMF / QuickSync**); WASAPI loopback + microphone + Track 3 per-process Voice Chat loopback; click-through corner HUD overlay | Cross-compiled and `clippy -D warnings` verified cleanly from macOS. **Not yet runtime-tested on native Windows hardware or with real games.** |
-| **Linux x64** (**X11 & Wayland**) | **X11**: `ffmpeg x11grab` + EWMH fullscreen/process/title game detection. **Wayland**: `xdg-desktop-portal` ScreenCast + PipeWire + GStreamer (via Python 3 / PyGObject). Audio: PulseAudio / PipeWire `parec` + `pactl` device enumeration | Core Linux crates (`cliprs-common`, `cliprs-capture`, `cliprs-audio`, `cliprs-buffer`, `cliprs-encoder`, `cliprs-editor`) cross-checked and Python portal helper syntax-verified. **Not yet runtime-tested on a live Linux X11/Wayland desktop or with real games.** |
+| **Windows 10 / 11** (`x86_64-pc-windows-msvc`) | **Windows Graphics Capture (WGC)** per-window/monitor capture + D3D11 zero-copy GPU scaling (`BGRA → NV12`); Media Foundation hardware MFT (**NVENC / AMF / QuickSync**, H.264 / HEVC / AV1); WASAPI loopback + microphone + Track 3 per-process Voice Chat loopback; Opus via `ffmpeg` for AV1 WebM; click-through corner HUD overlay | **Runtime-tested on Windows 11 Build 26300** (RTX 3070 + Intel UHD 770): full workspace suite passes, zero-FFmpeg MP4 capture/trim/compress verified, live H.264 zero-copy 60 fps (`0` drops) and AV1 WebM + multi-track Opus verified. |
+| **Linux x64** (**X11 & Wayland**) | **X11**: `ffmpeg x11grab` + EWMH fullscreen/process/title game detection. **Wayland**: `xdg-desktop-portal` ScreenCast + PipeWire + GStreamer (via Python 3 / PyGObject). Audio: PulseAudio / PipeWire `parec` + `pactl` device enumeration. Optional `ffmpeg-next` in-process encoder feature | Core Linux crates updated and `scripts/cliprs-linux.sh` translated to English. Native Linux build (`build-linux` CI job) and live X11/Wayland runtime testing pending on a Linux host. |
 
 ---
 
 ## Core Features
 
 - **Games only & Clip everything** (**Settings → General → Replay buffer**):
-  - **Games only** (default): On Windows, macOS, and X11, polls foreground focus every 250 ms with a 3-poll (750 ms) stop hysteresis so brief focus flickers or overlays do not wipe the replay buffer. Windows preserves detection of unrecognized fullscreen/borderless games (indie titles, emulators, custom paths) while excluding browsers, IDEs, terminals, chat/media apps, OBS, launchers, and `cliprs` itself. Add custom titles under **Settings → Capture → Game allowlist**.
+  - **Games only** (default): On Windows, macOS, and X11, polls foreground focus every 250 ms with a 3-poll (750 ms) stop hysteresis. Once a game is detected on Windows, `AutoGame` locks WGC onto that game's own window (`CreateForWindow`, falling back to the hosting monitor only if window capture fails) and keeps buffering while the game process stays alive — so Alt-Tabbing to Discord, Chrome, or `cliprs` preserves the replay buffer and records the game window instead of the desktop until the game closes. Add custom titles under **Settings → Capture → Game allowlist**.
   - **Clip everything**: Continuously buffers the selected display. On Wayland, both modes require a manual source selection via the system portal dialog (**Games only** requests a window; **Clip everything** also allows a monitor), and sharing continues until you click **Stop sharing**.
+- **Quality Presets & Live Storage Estimate** (**Settings → Capture**): One-click `Low`, `Medium`, `High`, and `Lossless` presets (auto-detecting `Custom`), widened bitrate (`2–60 Mbps`) and memory cap (`32–512 MB`) sliders, plus live estimated clip size, per-minute rate, 10-clip estimate, and buffer RAM readout.
 - **In-Memory GOP-Aligned Ring Buffer**: Configurable replay duration (15 s / 30 s / 60 s / 120 s) with a hard RAM cap and **0 B/s disk writes** until you save a clip.
-- **Fast Async Multi-Track MP4 Saves**: Pure-Rust ISO/IEC 14496-12 fast-start (`ftyp → moov → mdat`) muxer writing H.264/HEVC video alongside independent audio tracks:
+- **Fast Async Multi-Track MP4 & WebM Saves**: Pure-Rust ISO/IEC 14496-12 fast-start (`ftyp → moov → mdat`) MP4 muxer (H.264/HEVC + AAC/PCM) and pure-Rust EBML/Matroska WebM muxer (AV1 + Opus via `ffmpeg`/`libopus`), writing independent audio tracks:
   - Track 1: Game / System audio (WASAPI loopback on Windows, ScreenCaptureKit system audio on macOS, PulseAudio/PipeWire monitor on Linux)
   - Track 2: Microphone input with built-in pure-Rust **RNNoise** (`nnnoiseless`) noise suppression
   - Track 3: Optional per-process Voice Chat isolation (**Windows 10/11 only**)
   - **Failure isolation**: Individual audio track startup/encoder errors are logged and skipped so e.g. a missing or disconnected microphone does not disable game/system audio capture.
   - **Silence gap bridging**: Both FFmpeg AAC and Windows Media Foundation AAC encoders bridge forward timestamp gaps with digital silence so audio stays synced across silent loading screens.
 - **Built-In Library, Editor, Trimmer & Compressor**:
-  - 16:9 Clip Library with search, game tag filtering, sorting, and 320 px cached PNG thumbnails.
+  - 16:9 Clip Library indexing both `.mp4` and `.webm` clips with search, game tag filtering, sorting, and 320 px cached PNG thumbnails.
   - Preview player with playhead scrubbing, keyframe snapping, multi-track audio mixer, lossless keyframe-aligned trimming, and frame-accurate re-encoded trimming (`--precise`).
   - **Compress for Discord**: Two-pass target-size compression (`< 10 MB` / `25 MB` / `48 MB` presets, or custom `--target-mb`).
   - **Auto-compress clips** (**Settings → Storage**): Encodes new replays at 40% of the configured video bitrate (minimum 500 kbps).
+- **Consistent English Diagnostics**: Subprocess invocations force `LC_ALL=C`/`LANG=C`/`LC_MESSAGES=C`, Windows forces `en-US` UI language for OS/MF errors, and `scripts/cliprs-linux.sh` outputs English messages.
 - **Optional `nest.rip` Uploads**: 100% opt-in OAuth 2.0 or API Key integration with one-click sharing and automatic clipboard link copy. Credentials are stored separately from `config.toml` in `nestrip_credentials.json` (`0600` on Unix).
 - **Single-Instance, System Tray & Diagnostics**: On Windows and macOS, closing the window can minimize to the tray (`close_to_tray`) while recording continues, and `start_minimized` is honored on launch. Persistent runtime and crash logs are written automatically to disk.
 
@@ -171,7 +173,11 @@ Override the config path on any platform with `cliprs --config /path/to/config.t
 
 ## Known Limitations
 
-- **Hardware / real-game verification pending**: Native Windows runtime (WGC/D3D11/MF/WASAPI/HUD), live Linux X11/Wayland desktop (ScreenCast portal, PyGObject, GStreamer, PipeWire/PulseAudio), and real gameplay testing across all three OSes still need to be executed on real target machines.
+- **Hardware & OS notes**:
+  - **Windows AV1 on hybrid GPUs**: GPUs without native AV1 NVENC (e.g., RTX 3070 paired with Intel UHD 770 QuickSync AV1) use a cross-GPU CPU-staged NV12 readback path, which can limit 1080p AV1 encoding to ~26–35 fps. Use **H.264** or **HEVC** on those systems for zero-copy 60 fps (`0` dropped frames).
+  - **WebM editing**: Library indexing, thumbnails, and preview playback support `.webm`, while `trim` and `compress` currently operate on `.mp4` files only.
+  - **AV1 Opus audio & WebM playback on Windows**: Require `ffmpeg` (with `libopus`) on `PATH`. H.264/HEVC MP4 recording, trimming, compression, thumbnails, and playback remain zero-FFmpeg on Windows.
+  - **Linux runtime verification**: Live X11/Wayland desktop testing (and optional `--features cliprs-encoder/ffmpeg-next` builds) still needs to be executed on a Linux host.
 - **Linux Wayland**: Requires manual source selection each session (system portal security model); global hotkeys may be blocked by the compositor.
 - **Linux system tray**: Not currently implemented; closing the window exits `cliprs`.
 - **Per-process Voice Chat audio (Track 3)**: Windows 10/11 only (`ActivateAudioInterfaceAsync`). On macOS Track 3 captures silence; on Linux it is skipped with a warning log.
@@ -188,10 +194,10 @@ Workspace crates (see [ARCHITECTURE.md](ARCHITECTURE.md) for details):
 | --- | --- |
 | `crates/common` (`cliprs-common`) | Shared media packet types, `AppConfig` (TOML), errors, metadata, Linux `MediaPipe`, backend traits |
 | `crates/capture` (`cliprs-capture`) | Windows WGC + D3D11, macOS ScreenCaptureKit + AVFoundation, Linux X11/Wayland, pure-Rust game detector logic, synthetic backend |
-| `crates/encoder` (`cliprs-encoder`) | Windows MF hardware MFT (NVENC/AMF/QSV), D3D11 GPU scaler/CSC, Annex-B NAL tools, FFmpeg VideoToolbox/x264 pipe |
-| `crates/buffer` (`cliprs-buffer`) | Thread-safe GOP-aligned in-memory ring buffer, pure-Rust ISO BMFF multi-track MP4 muxer, async exporter |
-| `crates/audio` (`cliprs-audio`) | Multi-track WASAPI / CoreAudio / ScreenCaptureKit / PulseAudio capture, RNNoise denoising, MF/FFmpeg AAC-LC & PCM encoders |
-| `crates/editor` (`cliprs-editor`) | Pure-Rust ISO BMFF MP4 demuxer, playback/audio decoder, lossless & frame-accurate trimmer, two-pass compressor, thumbnails |
+| `crates/encoder` (`cliprs-encoder`) | Windows MF hardware MFT (NVENC/AMF/QSV, H.264/HEVC/AV1), D3D11 GPU scaler/CSC, Annex-B/OBU NAL tools, FFmpeg pipe backends, optional Linux `ffmpeg-next` backend |
+| `crates/buffer` (`cliprs-buffer`) | Thread-safe GOP-aligned in-memory ring buffer, pure-Rust ISO BMFF MP4 muxer & EBML/Matroska WebM muxer, async exporter |
+| `crates/audio` (`cliprs-audio`) | Multi-track WASAPI / CoreAudio / ScreenCaptureKit / PulseAudio capture, RNNoise denoising, MF/FFmpeg AAC-LC, FFmpeg Opus, & PCM encoders |
+| `crates/editor` (`cliprs-editor`) | Pure-Rust ISO BMFF MP4 demuxer & EBML WebM prober, playback/audio decoder, lossless & frame-accurate MP4 trimmer, two-pass compressor, thumbnails |
 | `crates/app` (`cliprs`) | Pipeline, auto-detector, CLI, system tray, global hotkeys, HUD overlay, `nest.rip` client, single-instance guard, `egui` UI |
 
 - [BENCHMARKS.md](BENCHMARKS.md) — baseline measurements & benchmark scripts (`scripts/benchmark.ps1`, `scripts/benchmark.sh`)

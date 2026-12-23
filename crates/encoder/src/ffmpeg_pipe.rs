@@ -34,6 +34,14 @@ pub enum FfmpegBackend {
     VideoToolboxHevc,
     /// Software x265 encoder (`libx265`, ultrafast + zerolatency).
     LibX265,
+    /// NVIDIA NVENC hardware AV1 encoder (`av1_nvenc`).
+    NvencAv1,
+    /// Intel QuickSync hardware AV1 encoder (`av1_qsv`).
+    QsvAv1,
+    /// SVT-AV1 software AV1 encoder (`libsvtav1`).
+    LibSvtAv1,
+    /// libaom software AV1 encoder (`libaom-av1`, realtime mode).
+    LibAomAv1,
 }
 
 impl FfmpegBackend {
@@ -44,6 +52,10 @@ impl FfmpegBackend {
             Self::LibX264 => "libx264",
             Self::VideoToolboxHevc => "hevc_videotoolbox",
             Self::LibX265 => "libx265",
+            Self::NvencAv1 => "av1_nvenc",
+            Self::QsvAv1 => "av1_qsv",
+            Self::LibSvtAv1 => "libsvtav1",
+            Self::LibAomAv1 => "libaom-av1",
         }
     }
 
@@ -54,6 +66,10 @@ impl FfmpegBackend {
             Self::LibX264 => "ffmpeg-libx264",
             Self::VideoToolboxHevc => "ffmpeg-hevc-videotoolbox",
             Self::LibX265 => "ffmpeg-libx265",
+            Self::NvencAv1 => "ffmpeg-av1-nvenc",
+            Self::QsvAv1 => "ffmpeg-av1-qsv",
+            Self::LibSvtAv1 => "ffmpeg-libsvtav1",
+            Self::LibAomAv1 => "ffmpeg-libaom-av1",
         }
     }
 
@@ -64,6 +80,10 @@ impl FfmpegBackend {
             Self::LibX264 => "x264 Software H.264 (FFmpeg)",
             Self::VideoToolboxHevc => "Apple VideoToolbox HEVC (FFmpeg)",
             Self::LibX265 => "x265 Software HEVC (FFmpeg)",
+            Self::NvencAv1 => "NVIDIA NVENC AV1 (FFmpeg)",
+            Self::QsvAv1 => "Intel QuickSync AV1 (FFmpeg)",
+            Self::LibSvtAv1 => "SVT-AV1 Software (FFmpeg)",
+            Self::LibAomAv1 => "libaom AV1 Software (FFmpeg)",
         }
     }
 
@@ -72,18 +92,23 @@ impl FfmpegBackend {
         match self {
             Self::VideoToolboxH264 | Self::LibX264 => VideoCodec::H264,
             Self::VideoToolboxHevc | Self::LibX265 => VideoCodec::Hevc,
+            Self::NvencAv1 | Self::QsvAv1 | Self::LibSvtAv1 | Self::LibAomAv1 => VideoCodec::Av1,
         }
     }
 
     /// Whether this backend uses dedicated GPU/ASIC hardware acceleration.
     pub fn is_hardware(self) -> bool {
-        matches!(self, Self::VideoToolboxH264 | Self::VideoToolboxHevc)
+        matches!(
+            self,
+            Self::VideoToolboxH264 | Self::VideoToolboxHevc | Self::NvencAv1 | Self::QsvAv1
+        )
     }
 
     fn output_format(self) -> &'static str {
         match self.codec() {
             VideoCodec::H264 => "h264",
             VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "ivf",
         }
     }
 }
@@ -132,6 +157,12 @@ pub fn available_ffmpeg_backends(codec: VideoCodec) -> Vec<FfmpegBackend> {
                 &[FfmpegBackend::LibX265]
             }
         }
+        VideoCodec::Av1 => &[
+            FfmpegBackend::NvencAv1,
+            FfmpegBackend::QsvAv1,
+            FfmpegBackend::LibSvtAv1,
+            FfmpegBackend::LibAomAv1,
+        ],
     };
 
     candidates
@@ -407,6 +438,68 @@ impl FfmpegPipeEncoder {
                     args.extend(["-tune".into(), "zerolatency".into()]);
                 }
             }
+            FfmpegBackend::NvencAv1 => {
+                args.extend([
+                    "-vf".into(),
+                    "format=nv12".into(),
+                    "-c:v".into(),
+                    "av1_nvenc".into(),
+                    "-preset".into(),
+                    "p4".into(),
+                    "-g".into(),
+                    gop.to_string(),
+                    "-force_key_frames".into(),
+                    kf_expr,
+                    "-b:v".into(),
+                    bitrate,
+                ]);
+            }
+            FfmpegBackend::QsvAv1 => {
+                args.extend([
+                    "-vf".into(),
+                    "format=nv12".into(),
+                    "-c:v".into(),
+                    "av1_qsv".into(),
+                    "-preset".into(),
+                    "veryfast".into(),
+                    "-g".into(),
+                    gop.to_string(),
+                    "-force_key_frames".into(),
+                    kf_expr,
+                    "-b:v".into(),
+                    bitrate,
+                ]);
+            }
+            FfmpegBackend::LibSvtAv1 => {
+                args.extend([
+                    "-vf".into(),
+                    "format=yuv420p".into(),
+                    "-c:v".into(),
+                    "libsvtav1".into(),
+                    "-preset".into(),
+                    "10".into(),
+                    "-g".into(),
+                    gop.to_string(),
+                    "-b:v".into(),
+                    bitrate,
+                ]);
+            }
+            FfmpegBackend::LibAomAv1 => {
+                args.extend([
+                    "-vf".into(),
+                    "format=yuv420p".into(),
+                    "-c:v".into(),
+                    "libaom-av1".into(),
+                    "-usage".into(),
+                    "realtime".into(),
+                    "-cpu-used".into(),
+                    "8".into(),
+                    "-g".into(),
+                    gop.to_string(),
+                    "-b:v".into(),
+                    bitrate,
+                ]);
+            }
         }
 
         args.extend([
@@ -475,7 +568,9 @@ impl VideoEncoder for FfmpegPipeEncoder {
             "spawning streaming ffmpeg video encoder"
         );
 
-        let mut child = Command::new(&self.ffmpeg_path)
+        let mut cmd = Command::new(&self.ffmpeg_path);
+        cliprs_common::force_english_locale(&mut cmd);
+        let mut child = cmd
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -548,6 +643,31 @@ impl VideoEncoder for FfmpegPipeEncoder {
                     };
                     let _ = packet_tx.send(pkt);
                 };
+
+                if codec == VideoCodec::Av1 {
+                    // Parse IVF container framing (32-byte header + repeated 12-byte frame headers).
+                    let mut header = [0u8; 32];
+                    if stdout.read_exact(&mut header).is_ok() {
+                        let mut frame_hdr = [0u8; 12];
+                        while stdout.read_exact(&mut frame_hdr).is_ok() {
+                            let size = u32::from_le_bytes([
+                                frame_hdr[0],
+                                frame_hdr[1],
+                                frame_hdr[2],
+                                frame_hdr[3],
+                            ]) as usize;
+                            if size == 0 || size > 64 * 1024 * 1024 {
+                                break;
+                            }
+                            let mut frame_buf = vec![0u8; size];
+                            if stdout.read_exact(&mut frame_buf).is_err() {
+                                break;
+                            }
+                            emit_au(Bytes::from(frame_buf));
+                        }
+                    }
+                    return;
+                }
 
                 loop {
                     match stdout.read(&mut buf) {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ClipError, Result};
 use crate::frame::CaptureTarget;
-use crate::media::{AudioCodec, EncoderPreference, ResolutionPreset, VideoCodec};
+use crate::media::{AudioCodec, EncoderPreference, QualityPreset, ResolutionPreset, VideoCodec};
 
 /// Video capture backend settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -606,6 +606,25 @@ pub fn wayland_session() -> bool {
         )
 }
 
+/// Estimated disk and RAM footprint for the current replay & quality configuration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StorageEstimate {
+    /// Estimated single saved clip size in decimal megabytes (`10^6` bytes).
+    pub clip_mb: f64,
+    /// Estimated in-memory replay buffer usage in MiB (`2^20` bytes).
+    pub ram_mib: f64,
+    /// Estimated storage consumed per minute of saved footage (decimal MB/min).
+    pub mb_per_minute: f64,
+    /// Estimated storage consumed by 10 clips of the current replay duration (decimal MB).
+    pub ten_clips_mb: f64,
+    /// Effective encoded video bitrate in kbps (after `auto_compress` if enabled).
+    pub effective_video_kbps: u32,
+    /// Combined bitrate of all enabled audio tracks in kbps.
+    pub total_audio_kbps: u32,
+    /// `true` when `ram_mib` exceeds `buffer.max_memory_mb`.
+    pub exceeds_ram_cap: bool,
+}
+
 impl AppConfig {
     pub fn games_only(&self) -> bool {
         !self.clip_everything && self.capture.target != CaptureTarget::TestPattern
@@ -628,7 +647,8 @@ impl AppConfig {
         }
     }
 
-    pub fn estimated_clip_mb(&self) -> f64 {
+    /// Combined bitrate of all currently enabled audio tracks in kbps.
+    pub fn active_audio_bitrate_kbps(&self) -> u32 {
         let audio = &self.audio;
         let tracks = [
             audio.game_system.enabled,
@@ -638,8 +658,60 @@ impl AppConfig {
         .into_iter()
         .filter(|enabled| *enabled)
         .count() as u32;
-        let rate = self.video_bitrate_kbps() + tracks * audio.bitrate_kbps;
+        tracks.saturating_mul(audio.bitrate_kbps)
+    }
+
+    /// Estimated single clip size in decimal megabytes (`10^6` bytes) for `buffer.duration_secs`.
+    pub fn estimated_clip_mb(&self) -> f64 {
+        let rate = self.video_bitrate_kbps() + self.active_audio_bitrate_kbps();
         f64::from(rate) * f64::from(self.buffer.duration_secs) / 8000.0
+    }
+
+    /// Detailed clip/library storage and replay-buffer RAM estimate for the current settings.
+    pub fn storage_estimate(&self) -> StorageEstimate {
+        let effective_video_kbps = self.video_bitrate_kbps();
+        let total_audio_kbps = self.active_audio_bitrate_kbps();
+        let total_kbps = f64::from(effective_video_kbps.saturating_add(total_audio_kbps));
+        let clip_mb = total_kbps * f64::from(self.buffer.duration_secs) / 8000.0;
+        let ram_mib = clip_mb / 1.048_576;
+        let mb_per_minute = total_kbps * 60.0 / 8000.0;
+        StorageEstimate {
+            clip_mb,
+            ram_mib,
+            mb_per_minute,
+            ten_clips_mb: clip_mb * 10.0,
+            effective_video_kbps,
+            total_audio_kbps,
+            exceeds_ram_cap: ram_mib > f64::from(self.buffer.max_memory_mb),
+        }
+    }
+
+    /// Detect which built-in [`QualityPreset`] exactly matches the current capture/encoder
+    /// settings, or `None` when the user has customized them manually.
+    pub fn detect_quality_preset(&self) -> Option<QualityPreset> {
+        QualityPreset::ALL.into_iter().find(|&preset| {
+            self.capture.resolution == preset.resolution()
+                && self.capture.fps == preset.fps()
+                && self.encoder.bitrate_kbps == preset.bitrate_kbps()
+        })
+    }
+
+    /// Apply a built-in [`QualityPreset`] to capture and encoder settings.
+    ///
+    /// Automatically raises `buffer.max_memory_mb` (rounded up to 16 MiB steps, clamped to
+    /// `32..=512 MiB`) if the new preset's estimated replay buffer RAM would exceed the current
+    /// cap, so presets like `Lossless` do not silently truncate the replay window.
+    pub fn apply_quality_preset(&mut self, preset: QualityPreset) {
+        self.capture.resolution = preset.resolution();
+        self.capture.fps = preset.fps();
+        self.encoder.bitrate_kbps = preset.bitrate_kbps();
+        self.encoder.keyframe_interval_secs = preset.keyframe_interval_secs();
+
+        let needed_mib = (self.storage_estimate().ram_mib * 1.1).ceil() as u32;
+        if needed_mib > self.buffer.max_memory_mb {
+            let rounded = needed_mib.div_ceil(16).saturating_mul(16);
+            self.buffer.max_memory_mb = rounded.clamp(32, 512);
+        }
     }
 
     /// Validate all nested configuration sections.

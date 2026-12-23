@@ -241,8 +241,11 @@ impl ClipProbe {
     }
 }
 
-/// Probe an `.mp4` clip on disk using the pure-Rust ISO BMFF demuxer (zero FFmpeg).
+/// Probe an `.mp4` or `.webm` clip on disk using the pure-Rust demuxer (zero FFmpeg).
 pub fn probe_clip(path: &Path) -> Result<ClipProbe> {
+    if crate::webm_probe::is_webm_path(path) {
+        return crate::webm_probe::probe_webm(path);
+    }
     let demuxed = parse_mp4(path)?;
     Ok(demuxed.to_probe())
 }
@@ -1103,11 +1106,9 @@ fn parse_esds_asc(mut data: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
             }
-            0x05 => {
-                // DecoderSpecificInfo = AudioSpecificConfig
-                if !payload.is_empty() {
-                    return Some(payload.to_vec());
-                }
+            // DecoderSpecificInfo = AudioSpecificConfig
+            0x05 if !payload.is_empty() => {
+                return Some(payload.to_vec());
             }
             _ => {}
         }

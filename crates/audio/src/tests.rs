@@ -782,7 +782,9 @@ fn multi_track_engine_channel_mode_and_device_enumeration_work() {
     )
     .expect("init PCM via factory");
     assert_eq!(enc.codec(), AudioCodec::Pcm);
-    assert!(create_audio_encoder(AudioCodec::Opus).is_err());
+    let opus_enc = create_audio_encoder(AudioCodec::Opus).expect("create Opus encoder via factory");
+    assert_eq!(opus_enc.codec(), AudioCodec::Opus);
+    assert_eq!(opus_enc.name(), "ffmpeg-opus");
 }
 
 // =========================================================================

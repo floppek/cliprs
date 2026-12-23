@@ -11,16 +11,16 @@ pub mod traits;
 pub use config::{
     AppConfig, AudioConfig, AudioTrackSettings, BufferConfig, CaptureConfig, EncoderConfig,
     HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
-    DEFAULT_NESTRIP_REDIRECT_PORT,
+    StorageEstimate, DEFAULT_NESTRIP_REDIRECT_PORT,
 };
 pub use error::{ClipError, Result};
-pub use ffmpeg::{find_ffmpeg, find_ffprobe};
+pub use ffmpeg::{find_ffmpeg, find_ffprobe, force_english_locale};
 pub use frame::{CaptureTarget, CapturedFrame, FramePayload};
 #[cfg(target_os = "windows")]
 pub use frame::{D3D11DeviceHandle, D3D11TextureHandle};
 pub use media::{
     AudioCodec, AudioPcmFrame, AudioTrackKind, EncodedAudioPacket, EncodedVideoPacket,
-    EncoderPreference, MediaPacket, PixelFormat, ResolutionPreset, VideoCodec,
+    EncoderPreference, MediaPacket, PixelFormat, QualityPreset, ResolutionPreset, VideoCodec,
 };
 pub use metadata::{AudioTrackInfo, ClipMetadata};
 pub use traits::{AudioCaptureBackend, AudioEncoder, CaptureBackend, VideoEncoder};
@@ -42,6 +42,8 @@ mod tests {
         assert_send_sync::<MediaPacket>();
         assert_send_sync::<AudioPcmFrame>();
         assert_send_sync::<AppConfig>();
+        assert_send_sync::<QualityPreset>();
+        assert_send_sync::<StorageEstimate>();
         assert_send_sync::<NestripConfig>();
         assert_send_sync::<NestripServer>();
         assert_send_sync::<NestripAuthMode>();
@@ -278,6 +280,48 @@ start_minimized = false
         assert!((s.linear_gain() - 0.5011872).abs() < 1e-4);
         s.muted = true;
         assert_eq!(s.linear_gain(), 0.0);
+    }
+
+    #[test]
+    fn quality_presets_roundtrip_custom_detection_and_ram_bump() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.detect_quality_preset(), None); // default is 1080p60 @ 10 Mbps
+
+        for preset in QualityPreset::ALL {
+            cfg.apply_quality_preset(preset);
+            assert_eq!(cfg.detect_quality_preset(), Some(preset));
+            assert_eq!(cfg.capture.resolution, preset.resolution());
+            assert_eq!(cfg.capture.fps, preset.fps());
+            assert_eq!(cfg.encoder.bitrate_kbps, preset.bitrate_kbps());
+            assert_eq!(
+                cfg.encoder.keyframe_interval_secs,
+                preset.keyframe_interval_secs()
+            );
+            cfg.validate().expect("preset config must validate");
+        }
+
+        // Lossless 30s @ 50 Mbps + audio (~189 MB) must auto-bump RAM cap past default 64 MB.
+        let est = cfg.storage_estimate();
+        assert!(est.clip_mb > 180.0);
+        assert!(est.mb_per_minute > 360.0);
+        assert!((est.ten_clips_mb - est.clip_mb * 10.0).abs() < 1e-6);
+        assert!(!est.exceeds_ram_cap);
+        assert!(cfg.buffer.max_memory_mb >= 192);
+
+        // Tweaking bitrate switches back to Custom (None).
+        cfg.encoder.bitrate_kbps = 12_000;
+        assert_eq!(cfg.detect_quality_preset(), None);
+
+        // auto_compress scales estimated clip size using 40% video bitrate.
+        cfg.apply_quality_preset(QualityPreset::High);
+        let full = cfg.storage_estimate();
+        cfg.auto_compress = true;
+        let compressed = cfg.storage_estimate();
+        assert!(compressed.clip_mb < full.clip_mb);
+        assert_eq!(
+            compressed.effective_video_kbps,
+            QualityPreset::High.bitrate_kbps() * 2 / 5
+        );
     }
 }
 

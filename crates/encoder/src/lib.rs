@@ -12,6 +12,8 @@
 
 pub mod fallback;
 pub mod ffmpeg_pipe;
+#[cfg(all(target_os = "linux", feature = "ffmpeg-next"))]
+pub mod linux_ffmpeg_next;
 pub mod nal;
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -148,24 +150,30 @@ pub fn available_encoders(codec: VideoCodec) -> Vec<EncoderDescriptor> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let mut list: Vec<EncoderDescriptor> = ffmpeg_pipe::available_ffmpeg_backends(codec)
-            .into_iter()
-            .map(|backend| {
-                let (vendor, preference) = if backend.is_hardware() {
-                    (EncoderVendor::AppleVideoToolbox, EncoderPreference::Auto)
-                } else {
-                    (EncoderVendor::Software, EncoderPreference::Software)
-                };
-                EncoderDescriptor {
-                    id: backend.cliprs_id().to_string(),
-                    name: backend.friendly_name().to_string(),
-                    codec: backend.codec(),
-                    vendor,
-                    preference,
-                    is_hardware: backend.is_hardware(),
-                }
-            })
-            .collect();
+        let mut list: Vec<EncoderDescriptor> = Vec::new();
+        #[cfg(all(target_os = "linux", feature = "ffmpeg-next"))]
+        {
+            list.extend(linux_ffmpeg_next::available_ffmpeg_next_encoders(codec));
+        }
+        list.extend(
+            ffmpeg_pipe::available_ffmpeg_backends(codec)
+                .into_iter()
+                .map(|backend| {
+                    let (vendor, preference) = if backend.is_hardware() {
+                        (EncoderVendor::AppleVideoToolbox, EncoderPreference::Auto)
+                    } else {
+                        (EncoderVendor::Software, EncoderPreference::Software)
+                    };
+                    EncoderDescriptor {
+                        id: backend.cliprs_id().to_string(),
+                        name: backend.friendly_name().to_string(),
+                        codec: backend.codec(),
+                        vendor,
+                        preference,
+                        is_hardware: backend.is_hardware(),
+                    }
+                }),
+        );
 
         if codec == VideoCodec::H264 {
             list.push(pure_rust_h264_descriptor());
@@ -216,7 +224,18 @@ pub fn create_video_encoder_with_preset(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (resolution, d3d11_device);
+        let _ = d3d11_device;
+        #[cfg(all(target_os = "linux", feature = "ffmpeg-next"))]
+        match linux_ffmpeg_next::FfmpegNextEncoder::with_resolution_preset(config, resolution) {
+            Ok(enc) => return Ok(Box::new(enc)),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "ffmpeg-next video encoder unavailable; falling back to ffmpeg pipe"
+                );
+            }
+        }
+        let _ = resolution;
         match FfmpegPipeEncoder::new(config) {
             Ok(enc) => Ok(Box::new(enc)),
             Err(ffmpeg_err) => {

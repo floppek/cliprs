@@ -2801,10 +2801,7 @@ fn track_display_label(info: &AudioTrackInfo) -> &str {
 }
 
 fn format_video_codec(codec: VideoCodec) -> &'static str {
-    match codec {
-        VideoCodec::H264 => "H.264",
-        VideoCodec::Hevc => "HEVC",
-    }
+    codec.display_label()
 }
 
 fn format_clip_spec_readout(clip: &LibraryClip) -> String {

@@ -552,6 +552,7 @@ fn trim_precise_reencode(
     let duration_secs = options.end_secs - options.start_secs;
 
     let mut cmd = Command::new(&ffmpeg);
+    cliprs_common::force_english_locale(&mut cmd);
     cmd.args(["-y", "-v", "error"])
         .arg("-ss")
         .arg(format!("{:.6}", options.start_secs))

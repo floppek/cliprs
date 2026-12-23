@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use cliprs_capture::{detect_active_game, CapturedWindowInfo};
+use cliprs_capture::{detect_active_game, is_game_process_alive, CapturedWindowInfo};
 use cliprs_common::{ClipError, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
@@ -64,6 +64,20 @@ impl GameDetectorState {
     /// Feed the latest foreground detection sample and return a transition event only when
     /// the tracked game genuinely starts, changes, or stops.
     pub fn update(&mut self, detected: Option<CapturedWindowInfo>) -> Option<AutoDetectEvent> {
+        self.update_with_liveness(detected, false)
+    }
+
+    /// Feed the latest foreground detection sample together with whether the currently
+    /// tracked game process/window is still alive in the background.
+    ///
+    /// When `active_alive` is `true` and the foreground window is no longer the game
+    /// (e.g., Alt-Tab to Discord/Chrome/Cliprs), the game stays active and the replay
+    /// buffer is preserved so clipping continues working in the background.
+    pub fn update_with_liveness(
+        &mut self,
+        detected: Option<CapturedWindowInfo>,
+        active_alive: bool,
+    ) -> Option<AutoDetectEvent> {
         match (self.active.clone(), detected) {
             (None, None) => {
                 self.missing_polls = 0;
@@ -89,6 +103,10 @@ impl GameDetectorState {
                 }
             }
             (Some(prev), None) => {
+                if active_alive {
+                    self.missing_polls = 0;
+                    return None;
+                }
                 self.missing_polls = self.missing_polls.saturating_add(1);
                 if self.missing_polls >= self.stop_hysteresis_polls {
                     self.active = None;
@@ -196,7 +214,11 @@ fn run_autodetect_loop(
 
     while !stop_flag.load(Ordering::Acquire) {
         let detected = detect_active_game(&allowlist);
-        if let Some(event) = state.update(detected) {
+        let active_alive = match (state.active_game(), &detected) {
+            (Some(active), None) => is_game_process_alive(active.pid, active.hwnd),
+            _ => false,
+        };
+        if let Some(event) = state.update_with_liveness(detected, active_alive) {
             *current.lock() = state.active_game().cloned();
             if tx.send(event).is_err() {
                 break;
@@ -284,5 +306,30 @@ mod tests {
             GameAutoDetector::start(Vec::new(), Duration::from_millis(120), 2).expect("start");
         thread::sleep(Duration::from_millis(60));
         detector.stop();
+    }
+
+    #[test]
+    fn alt_tab_keeps_game_active_while_process_alive_and_stops_on_exit() {
+        let mut state = GameDetectorState::new(2);
+        let roblox = sample_game(303, 9001, "RobloxPlayerBeta.exe", "Roblox");
+
+        assert_eq!(
+            state.update_with_liveness(Some(roblox.clone()), false),
+            Some(AutoDetectEvent::GameStarted(roblox.clone()))
+        );
+
+        // Many unfocused polls while the game is still running in the background must NOT stop.
+        for _ in 0..10 {
+            assert_eq!(state.update_with_liveness(None, true), None);
+            assert_eq!(state.active_game(), Some(&roblox));
+        }
+
+        // Once the game process actually exits, hysteresis stops it cleanly.
+        assert_eq!(state.update_with_liveness(None, false), None);
+        assert_eq!(
+            state.update_with_liveness(None, false),
+            Some(AutoDetectEvent::GameStopped(roblox))
+        );
+        assert!(state.active_game().is_none());
     }
 }

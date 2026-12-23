@@ -212,22 +212,39 @@ impl WgcCaptureBackend {
     ) -> Result<(GraphicsCaptureItem, String)> {
         match &config.target {
             CaptureTarget::AutoGame => {
-                // Capture the monitor hosting the detected game (or primary monitor when on the
-                // desktop) instead of locking onto a fragile game HWND. Monitor-level WGC capture
-                // avoids black screens on Vulkan/OpenGL/exclusive-fullscreen/anti-cheat games,
-                // survives Alt-Tab and splash-screen exits, and preserves the full replay buffer.
-                // Users who want strict single-window capture can explicitly select WindowHwnd.
+                // Capture the detected game's own window (`CreateForWindow`) so Alt-Tabbing to
+                // Discord/Chrome/Cliprs keeps recording the game window in the background instead
+                // of leaking the desktop or other apps. Fall back to the hosting monitor only if
+                // `CreateForWindow` fails for that window (e.g. restricted/anti-cheat HWND).
                 if let Some(game) = detect_active_game(&config.game_process_allowlist) {
                     let hwnd = HWND(game.hwnd as *mut c_void);
+                    let label = if game.game_tag.is_empty() {
+                        "Game".to_string()
+                    } else {
+                        game.game_tag.clone()
+                    };
+                    match create_item_for_window(hwnd) {
+                        Ok(item) => {
+                            return Ok((item, label));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                hwnd = game.hwnd,
+                                game = %label,
+                                error = %err,
+                                "CreateForWindow failed for detected game; falling back to hosting monitor"
+                            );
+                        }
+                    }
                     let hmon = monitor_for_window(hwnd).or_else(|| primary_monitor().ok());
                     if let Some(hmon) = hmon {
                         if let Ok(item) = create_item_for_monitor(hmon) {
-                            let label = if game.game_tag.is_empty() {
+                            let mon_label = if game.game_tag.is_empty() {
                                 monitor_label(hmon)
                             } else {
                                 game.game_tag
                             };
-                            return Ok((item, label));
+                            return Ok((item, mon_label));
                         }
                     }
                 }

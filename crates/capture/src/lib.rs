@@ -395,6 +395,24 @@ pub fn detect_active_game(allowlist: &[String]) -> Option<CapturedWindowInfo> {
     }
 }
 
+/// Returns `true` if the tracked game window or process is still alive (even when unfocused
+/// or minimized after Alt-Tab), so replay buffering can continue in the background.
+pub fn is_game_process_alive(pid: u32, hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_game_process_alive(pid, hwnd)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_game_process_alive(pid, hwnd)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (pid, hwnd);
+        false
+    }
+}
+
 /// Enumerate capturable visible top-level windows (detected games sorted first).
 ///
 /// Returns an empty list on non-Windows platforms.

@@ -1209,7 +1209,7 @@ fn real_thumbnail_and_preview_frame_extraction() {
 
     let loaded = image::open(&thumb_png).expect("open saved thumbnail PNG");
     assert_eq!(loaded.width(), 240);
-    assert_eq!(loaded.height(), 136); // 240 * 360 / 640 = 135 -> rounded to even (-2) = 136
+    assert_eq!(loaded.height(), 134); // 240 * 360 / 640 = 135 -> masked even (& !1) = 134
 
     // 3. Seeking past EOF clamps gracefully instead of failing.
     let end_preview =

@@ -127,6 +127,7 @@ pub fn nal_unit_type(codec: VideoCodec, nal: &[u8]) -> Option<u8> {
                 Some((nal[0] >> 1) & 0x3F)
             }
         }
+        VideoCodec::Av1 => None,
     }
 }
 
@@ -140,6 +141,7 @@ pub fn is_non_vcl_header_nal(codec: VideoCodec, nal: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => matches!(t, H264_NAL_SPS | H264_NAL_PPS | H264_NAL_AUD),
         VideoCodec::Hevc => matches!(t, HEVC_NAL_VPS | HEVC_NAL_SPS | HEVC_NAL_PPS | HEVC_NAL_AUD),
+        VideoCodec::Av1 => false,
     }
 }
 

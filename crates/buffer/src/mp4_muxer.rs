@@ -352,6 +352,12 @@ fn prepare_mux_plan(snapshot: &ClipSnapshot) -> Result<PreparedMux> {
             }
             VideoSampleConfig::HvcC(collector.build_hvcc()?)
         }
+        VideoCodec::Av1 => {
+            return Err(ClipError::Muxer(
+                "AV1 video must be muxed with the WebM exporter (.webm), not the MP4 muxer"
+                    .to_string(),
+            ));
+        }
     };
 
     let mut video_samples = Vec::with_capacity(video_packets.len());
@@ -852,6 +858,7 @@ fn build_ftyp_box(video_codec: VideoCodec) -> Vec<u8> {
     let codec_brand: &[u8; 4] = match video_codec {
         VideoCodec::H264 => b"avc1",
         VideoCodec::Hevc => b"hvc1",
+        VideoCodec::Av1 => b"av01",
     };
     write_box(&mut out, b"ftyp", |buf| {
         buf.extend_from_slice(b"isom"); // major_brand

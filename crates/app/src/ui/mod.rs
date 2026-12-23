@@ -2927,8 +2927,13 @@ fn maybe_bg_recover_pipeline(ctx: &BgDispatchContext, last_recovery_attempt: &mu
         pipeline.set_target_game_pid(None);
         pipeline.set_capture_target(configured_target);
     }
+    let had_error = pipeline.stats().last_error.is_some();
     if pipeline.start().is_ok() {
-        *last_recovery_attempt = None;
+        // Keep `last_recovery_attempt` armed when recovering from an earlier error so an async
+        // encoder initialization failure on the worker thread cannot spin-restart every 200 ms.
+        if !had_error {
+            *last_recovery_attempt = None;
+        }
         drop(guard);
         let _ = ctx.ui_tx.try_send(BgUiEvent::RefreshTray);
         ctx.egui_ctx.request_repaint();
