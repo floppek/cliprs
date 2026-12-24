@@ -654,6 +654,15 @@ impl ClipEditor {
         self.audio_preview.pause();
     }
 
+    /// Release decoded preview audio PCM buffers and video texture (up to ~115 MiB/track) when
+    /// hiding the window to tray. Reopening or resuming reloads cleanly from disk.
+    pub fn release_audio_buffers(&mut self) {
+        self.stop_playback();
+        self.audio_decode_gen = self.audio_decode_gen.wrapping_add(1);
+        self.audio_preview.clear();
+        self.preview_texture = None;
+    }
+
     /// Returns `true` when an async trim or compression export is currently in flight.
     pub fn has_active_job(&self) -> bool {
         self.active_compress.is_some() || self.active_trim.is_some()

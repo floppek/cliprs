@@ -57,7 +57,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows_core::{IInspectable, Interface};
 
-use crate::queue::{next_monotonic_timestamp, push_drop_oldest};
+use crate::queue::{next_monotonic_timestamp, push_drop_oldest, FrameRateLimiter};
 use crate::windows::d3d11::D3D11CaptureDevice;
 use crate::windows::detector::{
     detect_active_game, inspect_window, monitor_by_index, monitor_for_window, monitor_label,
@@ -124,6 +124,7 @@ impl Drop for WgcStartRollback {
 /// invocations from racing on `pool.Recreate(...)` or pushing out-of-order timestamps.
 struct FrameCallbackState {
     last_size: SizeInt32,
+    fps_limiter: FrameRateLimiter,
 }
 
 struct ActiveWgcSession {
@@ -388,6 +389,7 @@ impl CaptureBackend for WgcCaptureBackend {
         let dropped_frames = Arc::clone(&self.dropped_frames);
         let callback_state = Arc::new(Mutex::new(FrameCallbackState {
             last_size: initial_size,
+            fps_limiter: FrameRateLimiter::new(config.fps),
         }));
         let start_instant = Instant::now();
         let last_timestamp_us = Arc::new(AtomicI64::new(-1));
@@ -454,6 +456,16 @@ impl CaptureBackend for WgcCaptureBackend {
                     return Ok(());
                 }
 
+                // Enforce the configured capture FPS cap BEFORE the GPU CopyResource so excess
+                // frames on 120/144/240 Hz displays don't waste GPU bandwidth or inflate bitrate.
+                let raw_us = Instant::now()
+                    .saturating_duration_since(start_instant)
+                    .as_micros()
+                    .min(i64::MAX as u128) as i64;
+                if !state.fps_limiter.should_emit(raw_us) {
+                    return Ok(());
+                }
+
                 let surface = match frame.0.Surface() {
                     Ok(s) => s,
                     Err(err) => {
@@ -492,10 +504,6 @@ impl CaptureBackend for WgcCaptureBackend {
                 drop(surface);
                 drop(frame);
 
-                let raw_us = Instant::now()
-                    .saturating_duration_since(start_instant)
-                    .as_micros()
-                    .min(i64::MAX as u128) as i64;
                 let timestamp_us = next_monotonic_timestamp(&last_timestamp_us, raw_us);
 
                 let captured = CapturedFrame {

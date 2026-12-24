@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-blue)](https://github.com/floppek/cliprs/releases/tag/v0.3.2)
+[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-blue)](https://github.com/floppek/cliprs/releases/tag/v0.3.4)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -19,10 +19,10 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 ## Download
 
-Grab the latest build (`v0.3.2`) from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/tag/v0.3.2):
+Grab the latest build (`v0.3.4`) from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/tag/v0.3.4):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.2-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.2-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.4-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.4-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >
@@ -103,7 +103,7 @@ cargo test --workspace
 cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
-./scripts/bundle-macos.sh --dmg --tag v0.3.2
+./scripts/bundle-macos.sh --dmg --tag v0.3.4
 ```
 
 </details>

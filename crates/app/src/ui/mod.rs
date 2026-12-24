@@ -60,8 +60,10 @@ use crate::ui::theme::{
     STATUS_LIVE_BORDER, STATUS_WARNING, STATUS_WARNING_BORDER, STATUS_WARNING_SOFT, TEXT_PRIMARY,
 };
 
-/// Always-alive background event dispatcher cadence (independent of `eframe` redraws / App Nap).
+/// Always-alive background event dispatcher cadence while recording/saving.
 const BG_DISPATCH_INTERVAL: Duration = Duration::from_millis(20);
+/// Relaxed background dispatcher cadence while idle/waiting for a game (5× fewer timer wakeups).
+const BG_IDLE_DISPATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// Idle repaint interval keeping background GUI CPU utilization near 0%.
 const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(1000);
 /// Active clip playback repaint interval (~60 fps smooth playhead & 1080p60 frame updates).
@@ -232,6 +234,15 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         {
             setup.instance_descriptor.backends = eframe::wgpu::Backends::METAL;
         }
+        setup.device_descriptor = Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
+            label: Some("cliprs wgpu device"),
+            required_limits: eframe::wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..eframe::wgpu::Limits::default()
+            },
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        });
         native_options.wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
             ..Default::default()
@@ -1604,20 +1615,45 @@ impl CliprsApp {
             }
         }
 
-        // 3. Intercept window close when `close_to_tray` is active so replay buffering stays live
-        //    on the always-alive background thread while the window is hidden.
+        // 3. Intercept window close when `close_to_tray` is active.
+        //    When idle (no active game recording or background job), hand off to the
+        //    lightweight headless daemon (`cliprs --minimized --handoff`, ~3 MB Private RAM)
+        //    so the DX12/wgpu GUI exits completely. While actively recording, keep hiding in
+        //    place so the live in-memory replay buffer is preserved.
         if ctx.input(|i| i.viewport().close_requested())
             && self.config.close_to_tray
             && !self.force_quit.load(Ordering::Acquire)
             && self.tray.is_some()
         {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.window_hidden = true;
-            components::cancel_hotkey_recording(ctx);
-            self.sync_hotkey_recording_suspension(false);
-            crate::platform::trim_process_working_set();
-            self.editor.stop_playback();
+            let is_actively_recording = self
+                .last_pipeline_stats
+                .as_ref()
+                .is_some_and(|s| s.is_running && !s.waiting_for_game)
+                && !self.user_paused.load(Ordering::Acquire);
+            let has_ui_job = self.editor.has_active_job()
+                || self.quick_compress.is_some()
+                || self.active_oauth.is_some()
+                || self.active_nestrip_verify.is_some()
+                || self.active_upload.is_some()
+                || self.capture_retry_in_progress;
+
+            if should_handoff_to_daemon(
+                is_actively_recording,
+                has_ui_job,
+                self.config.uses_portal(),
+            ) && self.spawn_tray_daemon_handoff()
+            {
+                tracing::info!("handing off idle GUI to lightweight tray daemon");
+                self.force_quit.store(true, Ordering::SeqCst);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.window_hidden = true;
+                components::cancel_hotkey_recording(ctx);
+                self.sync_hotkey_recording_suspension(false);
+                crate::platform::trim_process_working_set();
+                self.editor.release_audio_buffers();
+            }
         }
 
         if self.pending_start_minimized {
@@ -1704,6 +1740,24 @@ impl CliprsApp {
                 IDLE_REPAINT_INTERVAL
             };
             ctx.request_repaint_after(repaint_after);
+        }
+    }
+
+    fn spawn_tray_daemon_handoff(&self) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--minimized").arg("--handoff");
+        if self.config_path != AppConfig::default_config_path() {
+            cmd.arg("--config").arg(&self.config_path);
+        }
+        match cmd.spawn() {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to spawn tray daemon handoff; hiding GUI instead");
+                false
+            }
         }
     }
 
@@ -2156,6 +2210,11 @@ impl eframe::App for CliprsApp {
                                 SettingsAction::ToastSuccess(msg) => {
                                     self.show_toast(ToastKind::Success, msg);
                                 }
+                                SettingsAction::RestartForUpdate => {
+                                    tracing::info!("closing GUI to complete self-update restart");
+                                    self.force_quit.store(true, Ordering::SeqCst);
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
                                 SettingsAction::ToastError(msg) => {
                                     self.show_toast(ToastKind::Error, msg);
                                 }
@@ -2192,6 +2251,16 @@ impl eframe::App for CliprsApp {
     fn on_exit(&mut self) {
         self.cleanup();
     }
+}
+
+/// Returns `true` when closing the GUI window to tray can safely exit the GUI process and
+/// hand off to the lightweight headless daemon without interrupting active recording or jobs.
+fn should_handoff_to_daemon(
+    is_actively_recording: bool,
+    has_active_job: bool,
+    uses_portal: bool,
+) -> bool {
+    !is_actively_recording && !has_active_job && !uses_portal
 }
 
 fn format_hotkey_update_toast(old: &HotkeyConfig, new: &HotkeyConfig) -> String {
@@ -2552,8 +2621,19 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
         // 6. Auto-recover if capture stopped unexpectedly while user did not pause.
         maybe_bg_recover_pipeline(&ctx, &mut last_recovery_attempt);
 
-        // Wait up to 20ms while waking immediately for GUI commands.
-        match ctx.cmd_rx.recv_timeout(BG_DISPATCH_INTERVAL) {
+        // Wait 20ms while actively recording/saving, or 100ms while idle (wakes immediately on cmd_rx).
+        let wait = if pending_saves.is_empty()
+            && !ctx
+                .pipeline
+                .lock()
+                .as_ref()
+                .is_some_and(RecordingPipeline::is_running)
+        {
+            BG_IDLE_DISPATCH_INTERVAL
+        } else {
+            BG_DISPATCH_INTERVAL
+        };
+        match ctx.cmd_rx.recv_timeout(wait) {
             Ok(cmd) => {
                 if !ctx.stop_flag.load(Ordering::Acquire) {
                     handle_bg_command(&ctx, cmd, &mut pending_saves, &mut last_recovery_attempt);
@@ -3729,5 +3809,13 @@ mod tests {
             format_hotkey_update_toast(&old, &multi),
             "Hotkeys updated: Save clip -> Ctrl+Shift+S"
         );
+    }
+
+    #[test]
+    fn should_handoff_to_daemon_only_when_idle_and_no_active_jobs() {
+        assert!(should_handoff_to_daemon(false, false, false));
+        assert!(!should_handoff_to_daemon(true, false, false));
+        assert!(!should_handoff_to_daemon(false, true, false));
+        assert!(!should_handoff_to_daemon(false, false, true));
     }
 }

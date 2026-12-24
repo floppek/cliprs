@@ -2,6 +2,22 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.4] - 2026-12-24
+
+### New
+- **1-click updates** — Settings → About can now download and install new releases directly (still manual only, zero telemetry).
+- **Custom recording settings** — set exact replay duration (5–300s), FPS cap (15–240 fps), and custom resolution (W × H).
+- **Hardware encoding warning** — warns when AV1 or your selected setup will fall back to CPU encoding.
+
+### Fixed
+- **Recorder now respects your FPS cap** instead of following game/monitor refresh rate.
+- **Encoder list only shows GPUs present on your system** (no more NVENC on AMD or AMF on NVIDIA).
+- **Better video playback fallback on Windows** — falls back to FFmpeg automatically when system codecs are missing (`0xC00D5212`).
+
+### Performance
+- **True lightweight tray mode** — when idle, closing to tray hands off to a tiny background service (`~3 MB` private / `~15 MB` RAM) without interrupting active recordings.
+- **Lower RAM, VRAM & binary size** — `18.1 MB` exe, `−69 MB` WS / `−171 MB` Private on open GUI vs `v0.3.2`, bounded thumbnail cache, smaller D3D11 copy pool, and fewer idle wakeups.
+
 ## [0.3.2] - 2026-12-24
 
 ### New

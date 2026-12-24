@@ -267,9 +267,26 @@ pub fn run_daemon(
                         }
                     }
                     TrayCommand::OpenApp => {
-                        tracing::info!(
-                            "Open Cliprs requested from tray (GUI host integrates in Phase 3)"
-                        );
+                        tracing::info!("Open Cliprs requested from tray; handing off to GUI");
+                        if let Ok(exe) = std::env::current_exe() {
+                            let mut cmd = std::process::Command::new(exe);
+                            cmd.arg("--handoff");
+                            if config_path != AppConfig::default_config_path() {
+                                cmd.arg("--config").arg(&config_path);
+                            }
+                            match cmd.spawn() {
+                                Ok(_) => {
+                                    should_quit = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to launch GUI from tray daemon"
+                                    );
+                                }
+                            }
+                        }
                     }
                     TrayCommand::OpenClipsFolder => {
                         if let Err(err) = std::fs::create_dir_all(&config.output_dir) {
@@ -349,7 +366,12 @@ pub fn run_daemon(
             }
         }
 
-        thread::sleep(Duration::from_millis(25));
+        let sleep_ms = if in_flight_saves.is_empty() && (user_paused || !pipeline.is_running()) {
+            100
+        } else {
+            25
+        };
+        thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     // Drain any in-flight clip saves before shutting down cleanly.

@@ -319,13 +319,25 @@ pub fn bgra_to_nv12_into_slice(
     let required = y_plane_len + y_plane_len / 2;
     debug_assert!(dst_nv12.len() >= required);
     let (y_plane, uv_plane) = dst_nv12[..required].split_at_mut(y_plane_len);
+    convert_bgra_block_rows_to_nv12(bgra, stride, w, 0, h / 2, y_plane, uv_plane);
+}
 
-    for by in 0..(h / 2) {
+fn convert_bgra_block_rows_to_nv12(
+    bgra: &[u8],
+    stride: usize,
+    w: usize,
+    by_start: usize,
+    row_count: usize,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) {
+    for local_by in 0..row_count {
+        let by = by_start + local_by;
         let sy0 = by * 2;
         let row0 = sy0 * stride;
         let row1 = row0 + stride;
-        let y_row0 = sy0 * w;
-        let uv_row = by * w;
+        let y_row0 = local_by * 2 * w;
+        let uv_row = local_by * w;
 
         let src_row0 = &bgra[row0..row0 + w * 4];
         let src_row1 = &bgra[row1..row1 + w * 4];
@@ -906,5 +918,22 @@ mod tests {
             assert_eq!(uv[0], 128);
             assert_eq!(uv[1], 128);
         }
+    }
+
+    #[test]
+    fn bgra_to_nv12_into_slice_matches_allocating_helper_at_720p() {
+        let w = 1280u32;
+        let h = 720u32;
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        for (i, b) in bgra.iter_mut().enumerate() {
+            *b = ((i * 37) % 256) as u8;
+        }
+
+        let mut in_place = vec![0u8; (w * h * 3 / 2) as usize];
+        bgra_to_nv12_into_slice(&bgra, stride, w, h, &mut in_place);
+        let allocated = bgra_to_nv12(&bgra, stride, w, h);
+
+        assert_eq!(in_place, allocated);
     }
 }

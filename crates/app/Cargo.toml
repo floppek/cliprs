@@ -42,8 +42,12 @@ ureq.workspace = true
 tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12"] }
 windows.workspace = true
 windows-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "metal"] }
 
 [build-dependencies]
 winresource.workspace = true

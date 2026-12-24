@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use cliprs::cli::{Cli, Command};
 use cliprs::logging::{init_logging, install_panic_hook, log_file_path, show_fatal_error_dialog};
-use cliprs::single_instance::{acquire_single_instance, SingleInstanceResult};
+use cliprs::single_instance::{
+    acquire_single_instance, acquire_single_instance_with_wait, SingleInstanceResult,
+};
 
 fn main() -> ExitCode {
     force_english_ui_language();
@@ -19,6 +21,7 @@ fn main() -> ExitCode {
 
     init_logging(has_console);
     install_panic_hook();
+    cliprs::updates::cleanup_old_binary();
 
     let cli = Cli::parse();
     let is_gui_launch = cli.command.is_none();
@@ -30,7 +33,12 @@ fn main() -> ExitCode {
     };
 
     let _single_instance_guard = if needs_single_instance {
-        match acquire_single_instance() {
+        let res = if cli.handoff {
+            acquire_single_instance_with_wait(std::time::Duration::from_secs(3))
+        } else {
+            acquire_single_instance()
+        };
+        match res {
             Ok(SingleInstanceResult::Primary(guard)) => Some(guard),
             Ok(SingleInstanceResult::AlreadyRunning) => {
                 tracing::info!("cliprs is already running; exiting duplicate launch cleanly");
@@ -90,7 +98,7 @@ where
         };
 
         match text {
-            "--minimized" => continue,
+            "--minimized" | "--handoff" => continue,
             "--config" | "-c" => {
                 // Skip the paired config path argument (if missing, let clap print usage).
                 if iter.next().is_none() {
@@ -167,6 +175,8 @@ mod tests {
     fn gui_and_autostart_launches_do_not_attach_parent_console() {
         assert!(!should_attach_parent_console(Vec::<&str>::new()));
         assert!(!should_attach_parent_console(["--minimized"]));
+        assert!(!should_attach_parent_console(["--handoff"]));
+        assert!(!should_attach_parent_console(["--minimized", "--handoff"]));
         assert!(!should_attach_parent_console(["--config", "custom.toml"]));
         assert!(!should_attach_parent_console([
             "-c",

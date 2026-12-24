@@ -38,6 +38,11 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub minimized: bool,
 
+    /// Internal flag indicating a seamless GUI <-> daemon handoff or update restart;
+    /// waits briefly for the previous process to release the single-instance lock.
+    #[arg(long, global = true, hide = true, default_value_t = false)]
+    pub handoff: bool,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Option<Command>,

@@ -31,8 +31,8 @@ use windows_core::Interface;
 
 /// Number of GPU copy textures rotated in a ring so WGC captures reuse VRAM surfaces
 /// instead of calling `CreateTexture2D` 60 times per second.
-/// Matches `FRAME_CHANNEL_CAPACITY` (3) + in-flight encoder conversion + headroom.
-const GPU_COPY_POOL_SIZE: usize = 8;
+/// Sized to `FRAME_CHANNEL_CAPACITY` (3) + 1 active encode + 1 in-flight copy (−23.7 MiB @ 1080p vs 8).
+const GPU_COPY_POOL_SIZE: usize = 5;
 
 struct GpuTexturePool {
     width: u32,

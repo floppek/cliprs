@@ -75,6 +75,27 @@ pub fn acquire_single_instance() -> Result<SingleInstanceResult> {
     }
 }
 
+/// Acquire the single-instance guard, retrying briefly while an outgoing process finishes
+/// a GUI <-> daemon handoff or self-update restart.
+pub fn acquire_single_instance_with_wait(
+    timeout: std::time::Duration,
+) -> Result<SingleInstanceResult> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match acquire_single_instance()? {
+            SingleInstanceResult::Primary(guard) => {
+                return Ok(SingleInstanceResult::Primary(guard))
+            }
+            SingleInstanceResult::AlreadyRunning => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(SingleInstanceResult::AlreadyRunning);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 /// Default lock file path on Unix / macOS (`<cache_dir>/cliprs/cliprs.lock`).
 #[cfg(unix)]
 pub fn default_lock_file_path() -> PathBuf {

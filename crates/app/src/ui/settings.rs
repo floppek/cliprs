@@ -90,6 +90,7 @@ pub enum SettingsAction {
     NestripDisconnect,
     AutostartUpdated(bool),
     PreviewOverlay(OverlayPosition),
+    RestartForUpdate,
     ToastSuccess(String),
     ToastError(String),
 }
@@ -136,6 +137,7 @@ impl fmt::Debug for SettingsAction {
             Self::NestripDisconnect => f.write_str("NestripDisconnect"),
             Self::AutostartUpdated(v) => f.debug_tuple("AutostartUpdated").field(v).finish(),
             Self::PreviewOverlay(pos) => f.debug_tuple("PreviewOverlay").field(pos).finish(),
+            Self::RestartForUpdate => f.write_str("RestartForUpdate"),
             Self::ToastSuccess(msg) => f.debug_tuple("ToastSuccess").field(msg).finish(),
             Self::ToastError(msg) => f.debug_tuple("ToastError").field(msg).finish(),
         }
@@ -192,10 +194,15 @@ pub struct SettingsView {
     reveal_api_key: bool,
     update_state: crate::updates::UpdateCheckState,
     update_rx: Option<crossbeam_channel::Receiver<crate::updates::UpdateCheckState>>,
+    update_download: Option<crate::updates::UpdateDownloadHandle>,
+    hardware_loaded: bool,
 }
 
 impl SettingsView {
-    /// Initialize settings draft from the active [`AppConfig`], querying OS hardware/audio lists.
+    /// Initialize settings draft from the active [`AppConfig`].
+    ///
+    /// Hardware/encoder/audio enumeration is deferred until the Settings tab is actually opened
+    /// so opening Cliprs on Library never loads Media Foundation encoder driver DLLs prematurely.
     pub fn new(active_config: &AppConfig) -> Self {
         #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
         let mut draft = active_config.clone();
@@ -203,16 +210,6 @@ impl SettingsView {
         {
             draft.start_with_windows = is_start_with_windows_enabled();
         }
-        let (audio_devices, audio_enum_error) = match enumerate_audio_devices() {
-            Ok(list) => (list, None),
-            Err(err) => (AudioDeviceList::default(), Some(err.to_string())),
-        };
-
-        let encoders_h264 = available_encoders(VideoCodec::H264);
-        let encoders_hevc = available_encoders(VideoCodec::Hevc);
-        let encoders_av1 = available_encoders(VideoCodec::Av1);
-
-        let displays = enumerate_displays();
         let output_dir_text = draft.output_dir.to_string_lossy().into_owned();
         let voice_chat_processes_text =
             format_process_name_list(&draft.audio.voice_chat.process_names);
@@ -223,12 +220,12 @@ impl SettingsView {
             output_dir_text,
             voice_chat_processes_text,
             game_allowlist_text,
-            displays,
-            audio_devices,
-            audio_enum_error,
-            encoders_h264,
-            encoders_hevc,
-            encoders_av1,
+            displays: Vec::new(),
+            audio_devices: AudioDeviceList::default(),
+            audio_enum_error: None,
+            encoders_h264: Vec::new(),
+            encoders_hevc: Vec::new(),
+            encoders_av1: Vec::new(),
 
             nestrip_client_secret: String::new(),
             saved_nestrip_client_secret: String::new(),
@@ -238,6 +235,8 @@ impl SettingsView {
             reveal_api_key: false,
             update_state: crate::updates::UpdateCheckState::Idle,
             update_rx: None,
+            update_download: None,
+            hardware_loaded: false,
         }
     }
 
@@ -288,6 +287,7 @@ impl SettingsView {
 
     /// Refresh OS audio endpoints and available video encoders.
     pub fn refresh_hardware(&mut self) {
+        self.hardware_loaded = true;
         match enumerate_audio_devices() {
             Ok(list) => {
                 self.audio_devices = list;
@@ -321,6 +321,9 @@ impl SettingsView {
         config_path: &Path,
         nestrip_status: &NestripUiStatus,
     ) -> Vec<SettingsAction> {
+        if !self.hardware_loaded {
+            self.refresh_hardware();
+        }
         let mut actions = Vec::new();
 
         // Keep PathBuf & process lists synced from text fields before validation/dirty check.
@@ -669,19 +672,18 @@ impl SettingsView {
         };
 
         let detected = self.current_codec_encoders();
-        let pref_options = [
-            EncoderPreference::Auto,
-            EncoderPreference::Nvenc,
-            EncoderPreference::Amf,
-            EncoderPreference::QuickSync,
-            EncoderPreference::Software,
-        ];
+        let pref_options = available_encoder_preferences(detected, self.draft.encoder.preference);
         let encoder_dropdown_options: Vec<(EncoderPreference, String)> = pref_options
             .into_iter()
             .map(|pref| (pref, encoder_preference_label(pref, detected)))
             .collect();
         let selected_encoder_label =
             encoder_preference_label(self.draft.encoder.preference, detected);
+        let encoding_warning = software_encoding_warning(
+            self.draft.encoder.codec,
+            self.draft.encoder.preference,
+            detected,
+        );
 
         let mut rescan_displays_requested = false;
         let mut target_options: Vec<(CaptureTarget, String)> = Vec::new();
@@ -810,17 +812,24 @@ impl SettingsView {
                 render_storage_estimate_strip(ui, &self.draft, &refreshed_est);
                 components::settings_divider(ui);
 
-                // 1. Replay duration
+                // 1. Replay duration (quick presets + custom 5..=300s value)
                 components::settings_row(
                     ui,
                     "Replay duration",
-                    Some("Seconds kept in RAM with 0 B/s disk writes"),
+                    Some("Seconds kept in RAM with 0 B/s disk writes (5–300 s)"),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
                         let _ = components::segmented_control(
                             ui,
                             "settings_replay_duration",
                             &mut self.draft.buffer.duration_secs,
                             &[(15, "15s"), (30, "30s"), (60, "60s"), (120, "120s")],
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.draft.buffer.duration_secs)
+                                .range(5..=300)
+                                .suffix("s")
+                                .speed(1.0),
                         );
                     },
                 );
@@ -856,37 +865,92 @@ impl SettingsView {
                 });
                 components::settings_divider(ui);
 
-                // 3. Output resolution
+                // 3. Output resolution (quick presets + custom W x H)
                 components::settings_row(
                     ui,
                     "Output resolution",
                     Some("GPU-scaled capture resolution"),
                     |ui| {
-                        let _ = components::segmented_control(
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        let is_custom = matches!(
+                            self.draft.capture.resolution,
+                            ResolutionPreset::Custom { .. }
+                        );
+                        let current_custom = match self.draft.capture.resolution {
+                            ResolutionPreset::Custom { width, height } => (width, height),
+                            _ => (1920, 1080),
+                        };
+                        let mut choice = if is_custom {
+                            3u8
+                        } else {
+                            match self.draft.capture.resolution {
+                                ResolutionPreset::Source => 0,
+                                ResolutionPreset::P1080 => 1,
+                                ResolutionPreset::P720 => 2,
+                                ResolutionPreset::Custom { .. } => 3,
+                            }
+                        };
+                        if components::segmented_control(
                             ui,
                             "settings_output_resolution",
-                            &mut self.draft.capture.resolution,
-                            &[
-                                (ResolutionPreset::Source, "Source"),
-                                (ResolutionPreset::P1080, "1080p"),
-                                (ResolutionPreset::P720, "720p"),
-                            ],
-                        );
+                            &mut choice,
+                            &[(0, "Source"), (1, "1080p"), (2, "720p"), (3, "Custom")],
+                        ) {
+                            self.draft.capture.resolution = match choice {
+                                0 => ResolutionPreset::Source,
+                                1 => ResolutionPreset::P1080,
+                                2 => ResolutionPreset::P720,
+                                _ => ResolutionPreset::Custom {
+                                    width: current_custom.0,
+                                    height: current_custom.1,
+                                },
+                            };
+                        }
+                        if let ResolutionPreset::Custom { width, height } =
+                            &mut self.draft.capture.resolution
+                        {
+                            let mut w = *width;
+                            let mut h = *height;
+                            if ui
+                                .add(egui::DragValue::new(&mut w).range(320..=7680).speed(2.0))
+                                .changed()
+                            {
+                                *width = (w & !1).clamp(320, 7680);
+                            }
+                            ui.label(
+                                RichText::new("×")
+                                    .font(font_regular(12.0))
+                                    .color(TEXT_MUTED),
+                            );
+                            if ui
+                                .add(egui::DragValue::new(&mut h).range(240..=4320).speed(2.0))
+                                .changed()
+                            {
+                                *height = (h & !1).clamp(240, 4320);
+                            }
+                        }
                     },
                 );
                 components::settings_divider(ui);
 
-                // 4. Frame rate
+                // 4. Frame rate (quick presets + custom 15..=240 fps cap)
                 components::settings_row(
                     ui,
                     "Frame rate",
-                    Some("Target capture and encode framerate"),
+                    Some("Target capture and encode FPS cap (15–240 fps)"),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
                         let _ = components::segmented_control(
                             ui,
                             "settings_frame_rate",
                             &mut self.draft.capture.fps,
-                            &[(30, "30 fps"), (60, "60 fps")],
+                            &[(30, "30 fps"), (60, "60 fps"), (120, "120 fps")],
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.draft.capture.fps)
+                                .range(15..=240)
+                                .suffix(" fps")
+                                .speed(1.0),
                         );
                     },
                 );
@@ -959,11 +1023,11 @@ impl SettingsView {
                 );
                 components::settings_divider(ui);
 
-                // 8. Hardware encoder
+                // 8. Hardware encoder (only lists GPU vendors detected for the selected codec)
                 components::settings_row(
                     ui,
                     "Hardware encoder",
-                    Some("GPU MFT preference (NVENC → AMF → QuickSync)"),
+                    Some("Only hardware encoders supported by your GPU are listed"),
                     |ui| {
                         let drop_w = ui.available_width().clamp(180.0, 290.0);
                         let _ = components::dropdown_select(
@@ -976,6 +1040,31 @@ impl SettingsView {
                         );
                     },
                 );
+                if let Some(warn_msg) = encoding_warning {
+                    ui.add_space(SPACE_2);
+                    Frame::NONE
+                        .fill(STATUS_WARNING_SOFT)
+                        .stroke(Stroke::new(1.0, STATUS_WARNING_BORDER))
+                        .corner_radius(CORNER_CONTROL)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                components::icon_widget(
+                                    ui,
+                                    Icon::AlertCircle,
+                                    14.0,
+                                    STATUS_WARNING,
+                                );
+                                ui.label(
+                                    RichText::new(warn_msg)
+                                        .font(font_regular(12.0))
+                                        .color(STATUS_WARNING),
+                                );
+                            });
+                        });
+                    ui.add_space(SPACE_2);
+                }
             },
         );
 
@@ -1748,6 +1837,40 @@ impl SettingsView {
                     .request_repaint_after(std::time::Duration::from_millis(120));
             }
         }
+        if let Some(dl) = &self.update_download {
+            match dl.rx.try_recv() {
+                Ok(state) => {
+                    let restart =
+                        matches!(state, crate::updates::UpdateCheckState::ReadyToRestart(_));
+                    self.update_state = state;
+                    self.update_download = None;
+                    if restart {
+                        actions.push(SettingsAction::RestartForUpdate);
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    let downloaded = dl.downloaded.load(std::sync::atomic::Ordering::Relaxed);
+                    let total = dl.total.load(std::sync::atomic::Ordering::Relaxed);
+                    if let crate::updates::UpdateCheckState::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_state
+                    {
+                        *d = downloaded;
+                        *t = total;
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(80));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.update_download = None;
+                    self.update_state = crate::updates::UpdateCheckState::Error(
+                        "Update download stopped".to_string(),
+                    );
+                }
+            }
+        }
         let log_path = crate::logging::log_file_path();
         let log_path_str = log_path.display().to_string();
 
@@ -1790,15 +1913,77 @@ impl SettingsView {
                                 )));
                             }
                         }
-                        crate::updates::UpdateCheckState::UpdateAvailable { tag, url } => {
+                        crate::updates::UpdateCheckState::UpdateAvailable { tag, url, asset } => {
                             let release_url = url.clone();
-                            let label = format!("Get {tag}");
-                            if components::primary_button(ui, None, &label).clicked() {
-                                if let Err(err) = open_url_in_browser(&release_url) {
-                                    actions.push(SettingsAction::ToastError(format!(
-                                        "Failed to open release page: {err}"
-                                    )));
+                            let tag_clone = tag.clone();
+                            let asset_clone = asset.clone();
+                            if let Some(dl_asset) = asset_clone {
+                                let label = format!("Update to {tag_clone}");
+                                if components::primary_button(ui, None, &label).clicked() {
+                                    self.update_state =
+                                        crate::updates::UpdateCheckState::Downloading {
+                                            tag: tag_clone.clone(),
+                                            downloaded: 0,
+                                            total: dl_asset.size,
+                                        };
+                                    self.update_download = Some(
+                                        crate::updates::spawn_update_download(tag_clone, dl_asset),
+                                    );
                                 }
+                                if components::secondary_button(ui, None, "Notes").clicked() {
+                                    if let Err(err) = open_url_in_browser(&release_url) {
+                                        actions.push(SettingsAction::ToastError(format!(
+                                            "Failed to open release page: {err}"
+                                        )));
+                                    }
+                                }
+                            } else {
+                                let label = format!("Get {tag_clone}");
+                                if components::primary_button(ui, None, &label).clicked() {
+                                    if let Err(err) = open_url_in_browser(&release_url) {
+                                        actions.push(SettingsAction::ToastError(format!(
+                                            "Failed to open release page: {err}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        crate::updates::UpdateCheckState::Downloading {
+                            tag,
+                            downloaded,
+                            total,
+                        } => {
+                            let text = if *total > 0 {
+                                let pct = ((*downloaded as f64 / *total as f64) * 100.0)
+                                    .clamp(0.0, 100.0);
+                                format!("Downloading {tag}… {pct:.0}%")
+                            } else {
+                                format!("Downloading {tag}… {}", format_bytes(*downloaded))
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .font(font_regular(12.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                        crate::updates::UpdateCheckState::ReadyToRestart(tag) => {
+                            ui.label(
+                                RichText::new(format!("Restarting into {tag}…"))
+                                    .font(font_regular(12.0))
+                                    .color(STATUS_LIVE),
+                            );
+                        }
+                        crate::updates::UpdateCheckState::OpenedInstaller(file_name) => {
+                            ui.label(
+                                RichText::new(format!("Opened {file_name}"))
+                                    .font(font_regular(12.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            if components::secondary_button(ui, None, "Check again").clicked() {
+                                self.update_state = crate::updates::UpdateCheckState::Checking;
+                                self.update_rx = Some(crate::updates::spawn_update_check(env!(
+                                    "CARGO_PKG_VERSION"
+                                )));
                             }
                         }
                         crate::updates::UpdateCheckState::Error(msg) => {
@@ -2531,6 +2716,67 @@ fn detect_duplicate_hotkeys(specs: &[&str; 4]) -> [bool; 4] {
     duplicates
 }
 
+/// Build the encoder preference list showing only hardware encoders actually detected on this
+/// machine (`Auto` + detected GPU vendors + `Software`), while preserving a saved preference from
+/// another PC so it renders visibly as unavailable instead of disappearing silently.
+fn available_encoder_preferences(
+    detected: &[EncoderDescriptor],
+    current: EncoderPreference,
+) -> Vec<EncoderPreference> {
+    let mut options = vec![EncoderPreference::Auto];
+    for candidate in [
+        EncoderPreference::Nvenc,
+        EncoderPreference::Amf,
+        EncoderPreference::QuickSync,
+    ] {
+        let present = detected
+            .iter()
+            .any(|enc| enc.is_hardware && enc.preference == candidate);
+        if present || current == candidate {
+            options.push(candidate);
+        }
+    }
+    options.push(EncoderPreference::Software);
+    options
+}
+
+/// Return a user-facing warning when recording will fall back to CPU software encoding
+/// (especially for AV1 without native hardware AV1 support) or when a saved GPU vendor is absent.
+fn software_encoding_warning(
+    codec: VideoCodec,
+    preference: EncoderPreference,
+    detected: &[EncoderDescriptor],
+) -> Option<String> {
+    let has_any_hw = detected.iter().any(|enc| enc.is_hardware);
+    if codec == VideoCodec::Av1 && !has_any_hw {
+        return Some(
+            "No hardware AV1 encoder detected — recording will use CPU software encoding (high CPU usage, possible frame drops). Consider H.264 or HEVC."
+                .to_string(),
+        );
+    }
+    if preference == EncoderPreference::Software {
+        return Some(
+            "Software (CPU) encoding selected — uses significantly more CPU during gameplay than hardware encoding."
+                .to_string(),
+        );
+    }
+    if matches!(
+        preference,
+        EncoderPreference::Nvenc | EncoderPreference::Amf | EncoderPreference::QuickSync
+    ) {
+        let selected_present = detected
+            .iter()
+            .any(|enc| enc.is_hardware && enc.preference == preference);
+        if !selected_present {
+            return Some(
+                "Selected hardware encoder is not available on this GPU — Auto fallback will be used."
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
 fn encoder_preference_label(pref: EncoderPreference, detected: &[EncoderDescriptor]) -> String {
     let hw_tag = |enc: &EncoderDescriptor| if enc.is_hardware { "[HW]" } else { "[SW]" };
 
@@ -2539,7 +2785,7 @@ fn encoder_preference_label(pref: EncoderPreference, detected: &[EncoderDescript
             if let Some(best) = detected.first() {
                 format!("Auto · {} {}", hw_tag(best), best.name)
             } else {
-                "Auto (Best GPU)".to_string()
+                "Auto (Software fallback)".to_string()
             }
         }
         EncoderPreference::Nvenc => {
@@ -2549,7 +2795,7 @@ fn encoder_preference_label(pref: EncoderPreference, detected: &[EncoderDescript
             {
                 format!("{} {}", hw_tag(enc), enc.name)
             } else {
-                "[HW] NVIDIA NVENC".to_string()
+                "[HW] NVIDIA NVENC (unavailable)".to_string()
             }
         }
         EncoderPreference::Amf => {
@@ -2559,7 +2805,7 @@ fn encoder_preference_label(pref: EncoderPreference, detected: &[EncoderDescript
             {
                 format!("{} {}", hw_tag(enc), enc.name)
             } else {
-                "[HW] AMD AMF".to_string()
+                "[HW] AMD AMF (unavailable)".to_string()
             }
         }
         EncoderPreference::QuickSync => {
@@ -2569,7 +2815,7 @@ fn encoder_preference_label(pref: EncoderPreference, detected: &[EncoderDescript
             {
                 format!("{} {}", hw_tag(enc), enc.name)
             } else {
-                "[HW] Intel QuickSync".to_string()
+                "[HW] Intel QuickSync (unavailable)".to_string()
             }
         }
         EncoderPreference::Software => {
@@ -2788,6 +3034,36 @@ mod tests {
             encoder_preference_label(EncoderPreference::Software, &detected),
             "[SW] Pure-Rust H.264 Fallback"
         );
+
+        // NVENC-only system must NOT offer AMD AMF or Intel QuickSync.
+        let opts = available_encoder_preferences(&detected, EncoderPreference::Auto);
+        assert_eq!(
+            opts,
+            vec![
+                EncoderPreference::Auto,
+                EncoderPreference::Nvenc,
+                EncoderPreference::Software
+            ]
+        );
+        // Saved unavailable preference remains visible for clarity and triggers warning.
+        let opts_missing = available_encoder_preferences(&detected, EncoderPreference::Amf);
+        assert!(opts_missing.contains(&EncoderPreference::Amf));
+        assert!(encoder_preference_label(EncoderPreference::Amf, &detected).contains("unavailable"));
+        assert!(
+            software_encoding_warning(VideoCodec::H264, EncoderPreference::Amf, &detected)
+                .is_some()
+        );
+        assert!(
+            software_encoding_warning(VideoCodec::H264, EncoderPreference::Auto, &detected)
+                .is_none()
+        );
+        assert!(software_encoding_warning(VideoCodec::Av1, EncoderPreference::Auto, &[]).is_some());
+        assert!(software_encoding_warning(
+            VideoCodec::H264,
+            EncoderPreference::Software,
+            &detected
+        )
+        .is_some());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Asynchronous clip library scanner, 320px PNG thumbnail cache, filtering/sorting,
 //! and responsive 16:9 card grid for `cliprs`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +31,8 @@ use crate::ui::theme::{
 
 /// Maximum pixel width for cached library card thumbnails.
 pub const THUMBNAIL_MAX_WIDTH: u32 = 320;
+/// Maximum number of decoded thumbnail GPU textures kept resident in RAM/VRAM simultaneously.
+const MAX_CACHED_THUMB_TEXTURES: usize = 64;
 
 const TOP_BAR_HEIGHT: f32 = 76.0;
 const GRID_GAP: f32 = SPACE_4;
@@ -137,6 +139,7 @@ enum CardOutcome {
 pub struct ClipLibrary {
     clips: Vec<LibraryClip>,
     textures: HashMap<String, TextureHandle>,
+    texture_lru: VecDeque<String>,
     requested_thumbs: HashSet<String>,
     search_query: String,
     focus_search_next_frame: bool,
@@ -175,6 +178,7 @@ impl ClipLibrary {
         Self {
             clips: Vec::new(),
             textures: HashMap::new(),
+            texture_lru: VecDeque::new(),
             requested_thumbs: HashSet::new(),
             search_query: String::new(),
             focus_search_next_frame: false,
@@ -509,6 +513,7 @@ impl ClipLibrary {
                     let valid_keys: HashSet<&str> =
                         self.clips.iter().map(|c| c.cache_key.as_str()).collect();
                     self.textures.retain(|k, _| valid_keys.contains(k.as_str()));
+                    self.texture_lru.retain(|k| valid_keys.contains(k.as_str()));
                     self.requested_thumbs
                         .retain(|k| valid_keys.contains(k.as_str()));
 
@@ -539,6 +544,12 @@ impl ClipLibrary {
                         TextureOptions::LINEAR,
                     );
                     self.textures.insert(res.cache_key.clone(), handle);
+                    touch_lru(&mut self.texture_lru, &res.cache_key);
+                    evict_lru_textures(
+                        &mut self.textures,
+                        &mut self.texture_lru,
+                        MAX_CACHED_THUMB_TEXTURES,
+                    );
                     for clip in self
                         .clips
                         .iter_mut()
@@ -703,6 +714,9 @@ impl ClipLibrary {
                                         for &clip_idx in row_indices {
                                             let clip = &self.clips[clip_idx];
                                             let texture = self.textures.get(&clip.cache_key);
+                                            if texture.is_some() {
+                                                touch_lru(&mut self.texture_lru, &clip.cache_key);
+                                            }
                                             let compress_progress = active_jobs
                                                 .compressing
                                                 .filter(|(p, _)| *p == clip.metadata.path.as_path())
@@ -1688,6 +1702,29 @@ fn load_or_extract_thumbnail(
     }
 }
 
+fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
+    if lru.back().is_some_and(|back| back == key) {
+        return;
+    }
+    if let Some(pos) = lru.iter().position(|k| k == key) {
+        lru.remove(pos);
+    }
+    lru.push_back(key.to_string());
+}
+
+fn evict_lru_textures<V>(
+    textures: &mut HashMap<String, V>,
+    lru: &mut VecDeque<String>,
+    max_entries: usize,
+) {
+    while textures.len() > max_entries {
+        let Some(oldest) = lru.pop_front() else {
+            break;
+        };
+        textures.remove(&oldest);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::ui::theme::BG_CANVAS;
@@ -2179,5 +2216,25 @@ mod tests {
         assert!(!is_indexable_mp4(&part_mp4));
         assert!(!is_indexable_mp4(&part_webm));
         assert!(!is_indexable_mp4(&dot_webm));
+    }
+
+    #[test]
+    fn lru_eviction_caps_cache_and_refreshes_touched_keys() {
+        let mut map: HashMap<String, usize> = HashMap::new();
+        let mut lru: VecDeque<String> = VecDeque::new();
+        for (idx, k) in ["a", "b", "c"].into_iter().enumerate() {
+            map.insert(k.to_string(), idx);
+            touch_lru(&mut lru, k);
+        }
+        // Refresh "a" so "b" becomes least recently used.
+        touch_lru(&mut lru, "a");
+        map.insert("d".to_string(), 3);
+        touch_lru(&mut lru, "d");
+        evict_lru_textures(&mut map, &mut lru, 3);
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key("a"));
+        assert!(!map.contains_key("b"));
+        assert!(map.contains_key("c"));
+        assert!(map.contains_key("d"));
     }
 }

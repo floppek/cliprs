@@ -160,6 +160,7 @@ fn is_same_game_instance(a: &CapturedWindowInfo, b: &CapturedWindowInfo) -> bool
 /// Low-overhead background thread watching for active fullscreen/borderless games.
 pub struct GameAutoDetector {
     stop_flag: Arc<AtomicBool>,
+    stop_tx: Sender<()>,
     current: Arc<Mutex<Option<CapturedWindowInfo>>>,
     rx: Receiver<AutoDetectEvent>,
     worker: Option<JoinHandle<()>>,
@@ -174,6 +175,7 @@ impl GameAutoDetector {
     ) -> Result<Self> {
         let interval = poll_interval.max(Duration::from_millis(100));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
         let current = Arc::new(Mutex::new(None));
         let (tx, rx) = unbounded::<AutoDetectEvent>();
 
@@ -188,6 +190,7 @@ impl GameAutoDetector {
                     interval,
                     stop_hysteresis_polls,
                     thread_stop,
+                    stop_rx,
                     thread_current,
                     tx,
                 );
@@ -198,6 +201,7 @@ impl GameAutoDetector {
 
         Ok(Self {
             stop_flag,
+            stop_tx,
             current,
             rx,
             worker: Some(handle),
@@ -222,6 +226,7 @@ impl GameAutoDetector {
     /// Stop the background polling thread cleanly.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.stop_tx.try_send(());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -239,12 +244,12 @@ fn run_autodetect_loop(
     poll_interval: Duration,
     stop_hysteresis_polls: u32,
     stop_flag: Arc<AtomicBool>,
+    stop_rx: Receiver<()>,
     current: Arc<Mutex<Option<CapturedWindowInfo>>>,
     tx: Sender<AutoDetectEvent>,
 ) {
     let mut state =
         GameDetectorState::with_hysteresis(DEFAULT_START_HYSTERESIS_POLLS, stop_hysteresis_polls);
-    let sleep_slice = Duration::from_millis(50);
 
     while !stop_flag.load(Ordering::Acquire) {
         let detected = detect_active_game(&allowlist);
@@ -261,11 +266,10 @@ fn run_autodetect_loop(
             *current.lock() = state.active_game().cloned();
         }
 
-        let mut slept = Duration::ZERO;
-        while slept < poll_interval && !stop_flag.load(Ordering::Acquire) {
-            let step = sleep_slice.min(poll_interval.saturating_sub(slept));
-            thread::sleep(step);
-            slept += step;
+        // Sleep the full poll interval in one OS wait while waking immediately on stop().
+        match stop_rx.recv_timeout(poll_interval) {
+            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
         }
     }
 }

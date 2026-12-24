@@ -111,7 +111,20 @@ pub fn extract_preview_frame_rgba(
         if crate::webm_probe::is_webm_path(video_path) {
             extract_preview_ffmpeg(video_path, seek_secs, max_width)
         } else {
-            extract_preview_windows_mf(video_path, seek_secs, max_width)
+            match extract_preview_windows_mf(video_path, seek_secs, max_width) {
+                Ok(frame) => Ok(frame),
+                Err(mf_err) => match extract_preview_ffmpeg(video_path, seek_secs, max_width) {
+                    Ok(frame) => {
+                        tracing::warn!(
+                            path = %video_path.display(),
+                            error = %mf_err,
+                            "Windows Media Foundation thumbnail decode failed; using FFmpeg fallback"
+                        );
+                        Ok(frame)
+                    }
+                    Err(_) => Err(mf_err),
+                },
+            }
         }
     }
 

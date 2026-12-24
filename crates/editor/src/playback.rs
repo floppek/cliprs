@@ -123,15 +123,43 @@ impl ContinuousVideoDecoder {
                     inner: VideoDecoderInner::Ffmpeg(inner),
                 })
             } else {
-                let inner = windows_impl::WindowsVideoDecoder::open(
+                match windows_impl::WindowsVideoDecoder::open(
                     path,
                     start_secs,
                     max_width,
                     effective_fps,
-                )?;
-                Ok(Self {
-                    inner: VideoDecoderInner::WindowsMf(inner),
-                })
+                ) {
+                    Ok(inner) => Ok(Self {
+                        inner: VideoDecoderInner::WindowsMf(inner),
+                    }),
+                    Err(mf_err) => {
+                        // Fall back to FFmpeg when Windows lacks a system codec decoder
+                        // (e.g. missing HEVC/AV1 Video Extension, HRESULT 0xC00D5212).
+                        let (out_width, out_height) =
+                            compute_preview_dimensions(probe.width, probe.height, max_width)?;
+                        match ffmpeg_impl::FfmpegVideoDecoder::open(
+                            path,
+                            start_secs,
+                            out_width,
+                            out_height,
+                            effective_fps,
+                        ) {
+                            Ok(inner) => {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %mf_err,
+                                    "Windows Media Foundation decoder failed; using FFmpeg fallback"
+                                );
+                                Ok(Self {
+                                    inner: VideoDecoderInner::Ffmpeg(inner),
+                                })
+                            }
+                            Err(_) => Err(ClipError::Editor(format!(
+                                "{mf_err} (tip: install the Windows codec extension or FFmpeg to decode this video)"
+                            ))),
+                        }
+                    }
+                }
             }
         }
 
@@ -524,7 +552,27 @@ pub fn decode_clip_audio_tracks(path: &Path) -> Result<DecodedAudioTracks> {
 
     #[cfg(target_os = "windows")]
     {
-        windows_impl::decode_audio_tracks_mf(path)
+        match windows_impl::decode_audio_tracks_mf(path) {
+            Ok(tracks) => Ok(tracks),
+            Err(mf_err) => {
+                let leading_delays_us: Vec<i64> = demuxed
+                    .audio_tracks
+                    .iter()
+                    .map(|t| t.samples.first().map(|s| s.pts_us).unwrap_or(0))
+                    .collect();
+                match ffmpeg_impl::decode_audio_tracks_ffmpeg(path, &leading_delays_us) {
+                    Ok(tracks) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %mf_err,
+                            "Windows Media Foundation audio decode failed; using FFmpeg fallback"
+                        );
+                        Ok(tracks)
+                    }
+                    Err(_) => Err(mf_err),
+                }
+            }
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
