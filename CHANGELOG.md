@@ -11,14 +11,15 @@ All notable changes to `cliprs` are documented in this file.
 
 ### Fixed
 - Fixed a crash when checking for updates.
+- Fixed a random crash on NVIDIA GPUs by using native DirectX 12 for the Windows UI.
 - Improved game detection (ignores overlays and utility windows).
 - Fixed fallback to desktop capture when a game closes during startup.
 - Fixed duplicate encoders in Settings and mixed-language Windows errors.
 - Improved audio error handling in the Editor and WebM trim accuracy.
 
 ### Performance
-- Switched to a lighter renderer (~25% smaller binary, significantly lower RAM usage).
-- Much faster Library startup with WebM clips and lower idle CPU/disk usage.
+- Lower idle RAM/CPU usage and stopped background UI redraws when minimized to tray.
+- Much faster Library startup with WebM clips and lower idle disk usage.
 - Smoother AV1 recording on dual-GPU systems.
 
 ### Other

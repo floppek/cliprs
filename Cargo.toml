@@ -41,9 +41,9 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
-    "glow",
     "links",
     "wayland",
+    "wgpu",
     "x11",
 ] }
 egui = "0.38.1"

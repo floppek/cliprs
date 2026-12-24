@@ -214,11 +214,29 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         .with_icon(Arc::new(icon));
     let start_minimized = config.start_minimized;
 
-    let native_options = eframe::NativeOptions {
+    let mut native_options = eframe::NativeOptions {
         viewport,
         centered: true,
         ..Default::default()
     };
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        #[cfg(target_os = "windows")]
+        {
+            // Restrict Windows GUI rendering to native DirectX 12 so NVIDIA's OpenGL-on-DXGI
+            // driver thread (`nvoglv64.dll`) and Vulkan ICDs are never loaded.
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::METAL;
+        }
+        native_options.wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+            ..Default::default()
+        };
+    }
 
     eframe::run_native(
         "cliprs",
@@ -272,6 +290,7 @@ pub struct CliprsApp {
     screen_access_missing: bool,
     capture_retry_in_progress: bool,
     pending_start_minimized: bool,
+    window_hidden: bool,
     force_quit: Arc<AtomicBool>,
     cleaned_up: bool,
 }
@@ -470,6 +489,7 @@ impl CliprsApp {
             screen_access_missing: !cliprs_capture::has_screen_recording_permission(),
             capture_retry_in_progress: false,
             pending_start_minimized: false,
+            window_hidden: false,
             force_quit,
             cleaned_up: false,
         }
@@ -1277,8 +1297,13 @@ impl CliprsApp {
                         .request_scan(self.config.output_dir.clone(), ctx.clone());
                     force_tray_refresh = true;
                 }
-                BgUiEvent::ShowWindow => {}
-                BgUiEvent::OpenLibrary => self.set_active_tab(ActiveTab::Library),
+                BgUiEvent::ShowWindow => {
+                    self.window_hidden = false;
+                }
+                BgUiEvent::OpenLibrary => {
+                    self.window_hidden = false;
+                    self.set_active_tab(ActiveTab::Library);
+                }
                 BgUiEvent::Quit => {
                     self.force_quit.store(true, Ordering::SeqCst);
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1588,6 +1613,7 @@ impl CliprsApp {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.window_hidden = true;
             components::cancel_hotkey_recording(ctx);
             self.sync_hotkey_recording_suspension(false);
             crate::platform::trim_process_working_set();
@@ -1656,23 +1682,29 @@ impl CliprsApp {
             }
         }
 
-        // 7. Adaptive low-CPU repaint cadence.
-        let repaint_after = if self.hud_overlay.is_active() {
-            Duration::from_millis(16)
-        } else if self.active_tab == ActiveTab::Editor && self.editor.is_playing() {
-            PLAYBACK_REPAINT_INTERVAL
-        } else if self.editor.has_active_job()
+        // 7. Adaptive low-CPU repaint cadence (skip periodic wakeups while hidden in tray
+        //    or minimized unless a HUD overlay or background UI job is active).
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let has_active_job = self.editor.has_active_job()
             || self.quick_compress.is_some()
             || self.active_oauth.is_some()
             || self.active_nestrip_verify.is_some()
             || self.active_upload.is_some()
-            || self.capture_retry_in_progress
-        {
-            JOB_PROGRESS_REPAINT_INTERVAL
-        } else {
-            IDLE_REPAINT_INTERVAL
-        };
-        ctx.request_repaint_after(repaint_after);
+            || self.capture_retry_in_progress;
+
+        if self.hud_overlay.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if has_active_job {
+            ctx.request_repaint_after(JOB_PROGRESS_REPAINT_INTERVAL);
+        } else if !self.window_hidden && !is_minimized {
+            let repaint_after = if self.active_tab == ActiveTab::Editor && self.editor.is_playing()
+            {
+                PLAYBACK_REPAINT_INTERVAL
+            } else {
+                IDLE_REPAINT_INTERVAL
+            };
+            ctx.request_repaint_after(repaint_after);
+        }
     }
 
     fn handle_editor_events(&mut self, events: Vec<EditorEvent>, ctx: &Context) {
@@ -2157,7 +2189,7 @@ impl eframe::App for CliprsApp {
         BG_CANVAS.to_normalized_gamma_f32()
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.cleanup();
     }
 }
