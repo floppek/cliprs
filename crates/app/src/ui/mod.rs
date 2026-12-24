@@ -63,7 +63,7 @@ use crate::ui::theme::{
 /// Always-alive background event dispatcher cadence (independent of `eframe` redraws / App Nap).
 const BG_DISPATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// Idle repaint interval keeping background GUI CPU utilization near 0%.
-const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(1000);
 /// Active clip playback repaint interval (~60 fps smooth playhead & 1080p60 frame updates).
 const PLAYBACK_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 /// Progress repaint interval when an async export/compression job is running.
@@ -1590,12 +1590,14 @@ impl CliprsApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             components::cancel_hotkey_recording(ctx);
             self.sync_hotkey_recording_suspension(false);
+            crate::platform::trim_process_working_set();
             self.editor.stop_playback();
         }
 
         if self.pending_start_minimized {
             self.pending_start_minimized = false;
             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            crate::platform::trim_process_working_set();
         }
 
         // 4. Poll Library scanner/thumbnails & Editor decoder/exports.
@@ -2155,7 +2157,7 @@ impl eframe::App for CliprsApp {
         BG_CANVAS.to_normalized_gamma_f32()
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cleanup();
     }
 }

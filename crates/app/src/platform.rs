@@ -351,6 +351,15 @@ pub fn is_start_with_windows_enabled() -> bool {
     }
 }
 
+/// Hint the OS to reclaim unused physical pages from this process's working set (called when
+/// hiding/minimizing the GUI to the system tray). No-op on non-Windows platforms.
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::trim_process_working_set();
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::mem::size_of;
@@ -638,6 +647,13 @@ mod windows_impl {
         }
 
         Ok(())
+    }
+
+    pub fn trim_process_working_set() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        // Passing `(usize::MAX, usize::MAX)` asks the Windows memory manager to trim idle pages
+        // (e.g., unused GPU/shader-compiler/UI pages) out of the working set immediately.
+        let _ = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
     }
 
     pub fn is_start_with_windows_enabled() -> bool {

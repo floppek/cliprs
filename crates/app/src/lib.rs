@@ -15,6 +15,7 @@ pub mod platform;
 pub mod single_instance;
 pub mod tray;
 pub mod ui;
+pub mod updates;
 
 pub use autodetect::{AutoDetectEvent, GameAutoDetector, GameDetectorState};
 pub use chime::{build_save_chime_wav, play_save_chime};

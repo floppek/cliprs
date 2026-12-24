@@ -21,7 +21,7 @@ use egui::{
 
 use crate::hotkey::{parse_hotkey, DEFAULT_SAVE_CLIP_HOTKEY};
 use crate::nestrip::{NestripCredentials, NestripFileStats, NestripFolder};
-use crate::platform::{copy_text_to_clipboard, open_folder_selecting};
+use crate::platform::{copy_text_to_clipboard, open_folder_selecting, open_url_in_browser};
 #[cfg(target_os = "windows")]
 use crate::platform::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::ui::components::{self, Icon};
@@ -190,6 +190,8 @@ pub struct SettingsView {
     saved_nestrip_api_key: String,
     reveal_client_secret: bool,
     reveal_api_key: bool,
+    update_state: crate::updates::UpdateCheckState,
+    update_rx: Option<crossbeam_channel::Receiver<crate::updates::UpdateCheckState>>,
 }
 
 impl SettingsView {
@@ -234,6 +236,8 @@ impl SettingsView {
             saved_nestrip_api_key: String::new(),
             reveal_client_secret: false,
             reveal_api_key: false,
+            update_state: crate::updates::UpdateCheckState::Idle,
+            update_rx: None,
         }
     }
 
@@ -1734,12 +1738,21 @@ impl SettingsView {
         ui.add_space(ROW_PAD_Y);
     }
 
-    fn render_about_diagnostics_group(&self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+    fn render_about_diagnostics_group(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+        if let Some(rx) = &self.update_rx {
+            if let Ok(state) = rx.try_recv() {
+                self.update_state = state;
+                self.update_rx = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
         let log_path = crate::logging::log_file_path();
         let log_path_str = log_path.display().to_string();
 
         components::settings_group(ui, "About & Diagnostics", None, |ui| {
-            // 1. cliprs version & license
+            // 1. cliprs version & license + manual update checker (zero background telemetry)
             components::settings_row(
                 ui,
                 "cliprs version",
@@ -1747,6 +1760,62 @@ impl SettingsView {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_2;
                     render_mono_code_pill(ui, concat!("v", env!("CARGO_PKG_VERSION")));
+                    match &self.update_state {
+                        crate::updates::UpdateCheckState::Idle => {
+                            if components::secondary_button(ui, None, "Check for updates").clicked()
+                            {
+                                self.update_state = crate::updates::UpdateCheckState::Checking;
+                                self.update_rx = Some(crate::updates::spawn_update_check(env!(
+                                    "CARGO_PKG_VERSION"
+                                )));
+                            }
+                        }
+                        crate::updates::UpdateCheckState::Checking => {
+                            ui.label(
+                                RichText::new("Checking…")
+                                    .font(font_regular(12.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        crate::updates::UpdateCheckState::UpToDate(_) => {
+                            ui.label(
+                                RichText::new("Up to date")
+                                    .font(font_regular(12.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            if components::secondary_button(ui, None, "Check again").clicked() {
+                                self.update_state = crate::updates::UpdateCheckState::Checking;
+                                self.update_rx = Some(crate::updates::spawn_update_check(env!(
+                                    "CARGO_PKG_VERSION"
+                                )));
+                            }
+                        }
+                        crate::updates::UpdateCheckState::UpdateAvailable { tag, url } => {
+                            let release_url = url.clone();
+                            let label = format!("Get {tag}");
+                            if components::primary_button(ui, None, &label).clicked() {
+                                if let Err(err) = open_url_in_browser(&release_url) {
+                                    actions.push(SettingsAction::ToastError(format!(
+                                        "Failed to open release page: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        crate::updates::UpdateCheckState::Error(msg) => {
+                            ui.label(
+                                RichText::new("Check failed")
+                                    .font(font_regular(12.0))
+                                    .color(DESTRUCTIVE),
+                            )
+                            .on_hover_text(msg);
+                            if components::secondary_button(ui, None, "Retry").clicked() {
+                                self.update_state = crate::updates::UpdateCheckState::Checking;
+                                self.update_rx = Some(crate::updates::spawn_update_check(env!(
+                                    "CARGO_PKG_VERSION"
+                                )));
+                            }
+                        }
+                    }
                     components::icon_widget(ui, Icon::Info, 15.0, TEXT_MUTED)
                         .on_hover_text("Native Rust game clipper — all media stays local");
                 },

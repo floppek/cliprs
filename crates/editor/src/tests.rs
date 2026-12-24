@@ -1289,3 +1289,53 @@ fn real_compress_with_trim_range_and_selective_audio() {
     assert_eq!(probe.audio_tracks.len(), 1);
     verify_ffmpeg_decodes_cleanly(&out_mp4);
 }
+
+#[test]
+fn trim_webm_to_mp4_reports_exact_audio_samples_and_fast_start() {
+    if !tool_available("ffmpeg") || !tool_available("ffprobe") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let source_webm = dir.path().join("src_clip.webm");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=3:size=320x180:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "400k",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+        ])
+        .arg(&source_webm)
+        .status()
+        .expect("generate test webm");
+    assert!(status.success(), "ffmpeg failed to generate test webm");
+
+    let out_mp4 = dir.path().join("trimmed_out.mp4");
+    let report = trim_clip(&source_webm, &out_mp4, &TrimOptions::lossless(0.5, 2.5))
+        .expect("trim webm to mp4");
+
+    assert!(report.fast_start, "expected fast-start MP4 output");
+    assert_eq!(report.audio_tracks, 1);
+    assert!(
+        report.audio_samples > 0,
+        "expected non-zero audio_samples for trimmed MP4, got {}",
+        report.audio_samples
+    );
+    assert!(report.video_samples > 0);
+    verify_ffmpeg_decodes_cleanly(&out_mp4);
+}

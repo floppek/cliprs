@@ -1054,6 +1054,26 @@ fn render_clip_card(
             OVERLAY_PILL_BG,
         );
 
+        // Top-left codec · resolution · fps pill (e.g. `AV1 · 1080p60`).
+        if clip.probe.height > 0 {
+            let fps = clip.probe.fps.round().clamp(1.0, 240.0) as u32;
+            let codec_label = match clip.probe.video_codec {
+                cliprs_common::VideoCodec::Av1 => "AV1",
+                cliprs_common::VideoCodec::Hevc => "HEVC",
+                cliprs_common::VideoCodec::H264 => "H.264",
+            };
+            let spec_label = format!("{codec_label} · {}p{fps}", clip.probe.height);
+            components::overlay_pill(
+                &thumb_painter,
+                Pos2::new(thumb_rect.left() + SPACE_2, thumb_rect.top() + SPACE_2),
+                Align2::LEFT_TOP,
+                &spec_label,
+                font_mono(10.0),
+                TEXT_SECONDARY,
+                OVERLAY_PILL_BG,
+            );
+        }
+
         // Bottom-left upload / compression progress bar + pill, or multi-track audio badge (> 1 track)
         if let Some((verb, progress)) = job_overlay {
             let clamped = progress.clamp(0.0, 1.0);

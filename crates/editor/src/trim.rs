@@ -110,6 +110,10 @@ pub fn trim_clip_lossless(
     options.validate()?;
     let started = Instant::now();
 
+    if crate::webm_probe::is_webm_path(input) {
+        return trim_webm_ffmpeg(input, output, options, true, started);
+    }
+
     let demuxed = parse_mp4(input)?;
     let video = &demuxed.video;
 
@@ -274,6 +278,10 @@ pub fn trim_clip_lossless(
 pub fn trim_clip_precise(input: &Path, output: &Path, options: &TrimOptions) -> Result<TrimReport> {
     options.validate()?;
     let started = Instant::now();
+
+    if crate::webm_probe::is_webm_path(input) {
+        return trim_webm_ffmpeg(input, output, options, false, started);
+    }
 
     let demuxed = parse_mp4(input)?;
     if options.start_secs >= demuxed.duration_secs {
@@ -637,7 +645,187 @@ fn trim_precise_reencode(
     })
 }
 
-#[cfg(not(target_os = "windows"))]
+fn trim_webm_ffmpeg(
+    input: &Path,
+    output: &Path,
+    options: &TrimOptions,
+    prefer_lossless: bool,
+    started: Instant,
+) -> Result<TrimReport> {
+    use std::fs;
+    use std::process::Command;
+
+    let probe = crate::webm_probe::probe_webm(input)?;
+    if options.start_secs >= probe.duration_secs {
+        return Err(ClipError::InvalidArgument(format!(
+            "trim start_secs ({:.3}s) is at or past clip duration ({:.3}s)",
+            options.start_secs, probe.duration_secs
+        )));
+    }
+    let clipped_end = options.end_secs.min(probe.duration_secs);
+    let duration = (clipped_end - options.start_secs).max(0.05);
+
+    let ffmpeg = cliprs_common::find_ffmpeg().ok_or_else(|| {
+        ClipError::Editor(
+            "ffmpeg not found (required for trimming WebM clips on this system)".to_string(),
+        )
+    })?;
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let output_is_webm = crate::webm_probe::is_webm_path(output);
+    let part_path = if output_is_webm {
+        let stem = output
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".to_string());
+        output.with_file_name(format!(".{stem}.{}.part.webm", std::process::id()))
+    } else {
+        temp_part_mp4_path(output)
+    };
+
+    let selected_audio_indices: Vec<usize> = probe
+        .audio_tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| match &options.enabled_audio_tracks {
+            Some(allowed) => allowed.contains(&t.track_id),
+            None => true,
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let can_stream_copy = prefer_lossless && output_is_webm;
+
+    let mut cmd = Command::new(&ffmpeg);
+    cliprs_common::force_english_locale(&mut cmd);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    cmd.arg("-ss")
+        .arg(format!("{:.6}", options.start_secs))
+        .arg("-i")
+        .arg(input)
+        .arg("-t")
+        .arg(format!("{duration:.6}"))
+        .args(["-map", "0:v:0"]);
+    for &idx in &selected_audio_indices {
+        cmd.arg("-map").arg(format!("0:a:{idx}"));
+    }
+
+    if can_stream_copy {
+        cmd.args(["-c", "copy"]);
+    } else if output_is_webm {
+        cmd.args([
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            "28",
+            "-b:v",
+            "0",
+            "-row-mt",
+            "1",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "128k",
+        ]);
+    } else {
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ]);
+    }
+    cmd.arg(&part_path);
+
+    let out = cmd.output().map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        ClipError::Editor(format!("failed to spawn ffmpeg for WebM trim: {e}"))
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&part_path);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(ClipError::Editor(format!(
+            "ffmpeg WebM trim failed ({}): {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+
+    if let Err(err) = fs::rename(&part_path, output) {
+        let _ = fs::remove_file(&part_path);
+        return Err(err.into());
+    }
+
+    let out_size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
+    let (
+        output_duration_secs,
+        video_samples,
+        video_keyframes,
+        audio_tracks,
+        audio_samples,
+        fast_start,
+    ) = if output_is_webm {
+        let out_probe = crate::demux::probe_clip(output)?;
+        (
+            out_probe.duration_secs,
+            out_probe.video_sample_count,
+            out_probe.keyframe_timestamps_secs.len(),
+            out_probe.audio_tracks.len(),
+            0,
+            out_probe.fast_start,
+        )
+    } else {
+        let out_demux = parse_mp4(output)?;
+        let total_audio_samples: usize =
+            out_demux.audio_tracks.iter().map(|t| t.samples.len()).sum();
+        (
+            out_demux.duration_secs,
+            out_demux.video.samples.len(),
+            out_demux.video.keyframe_indices.len(),
+            out_demux.audio_tracks.len(),
+            total_audio_samples,
+            out_demux.fast_start,
+        )
+    };
+    Ok(TrimReport {
+        input_path: input.to_path_buf(),
+        output_path: output.to_path_buf(),
+        requested_start_secs: options.start_secs,
+        requested_end_secs: options.end_secs,
+        actual_start_secs: options.start_secs,
+        actual_end_secs: clipped_end,
+        output_duration_secs,
+        output_size_bytes: out_size,
+        video_samples,
+        video_keyframes,
+        audio_tracks,
+        audio_samples,
+        lossless: can_stream_copy,
+        fast_start,
+        elapsed: started.elapsed(),
+    })
+}
+
 fn temp_part_mp4_path(output: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);

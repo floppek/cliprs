@@ -92,15 +92,53 @@ pub fn is_game_process_alive(pid: u32, hwnd: isize) -> bool {
 /// window. Returns `None` if no qualifying game window is active (callers should fall back
 /// to the primary monitor).
 pub fn detect_active_game(allowlist: &[String]) -> Option<CapturedWindowInfo> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct ForegroundCache {
+        hwnd: isize,
+        allowlist: Vec<String>,
+        checked_at: Instant,
+        result: Option<CapturedWindowInfo>,
+    }
+
+    static CACHE: OnceLock<Mutex<Option<ForegroundCache>>> = OnceLock::new();
+    const CACHE_TTL: Duration = Duration::from_secs(2);
+
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() {
         return None;
     }
+    let fg_raw = fg.0 as isize;
+    let now = Instant::now();
 
-    let (info, classification) = inspect_window(fg, allowlist)?;
-    (classification.is_auto_game_candidate()
-        && (info.is_allowlisted || !crate::detector_logic::is_launcher(&info.process_name)))
-    .then_some(info)
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.hwnd == fg_raw
+                && now.duration_since(entry.checked_at) < CACHE_TTL
+                && entry.allowlist.as_slice() == allowlist
+            {
+                return entry.result.clone();
+            }
+        }
+    }
+
+    let result = inspect_window(fg, allowlist).and_then(|(info, classification)| {
+        (classification.is_auto_game_candidate()
+            && (info.is_allowlisted || !crate::detector_logic::is_launcher(&info.process_name)))
+        .then_some(info)
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(ForegroundCache {
+            hwnd: fg_raw,
+            allowlist: allowlist.to_vec(),
+            checked_at: now,
+            result: result.clone(),
+        });
+    }
+    result
 }
 
 /// Enumerate visible, capturable top-level windows (excluding desktop/shell/system

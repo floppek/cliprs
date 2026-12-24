@@ -7,6 +7,8 @@ pub mod frame;
 pub mod media;
 pub mod metadata;
 pub mod traits;
+#[cfg(target_os = "windows")]
+pub mod win_error;
 
 pub use config::{
     AppConfig, AudioConfig, AudioTrackSettings, BufferConfig, CaptureConfig, EncoderConfig,
@@ -24,6 +26,8 @@ pub use media::{
 };
 pub use metadata::{AudioTrackInfo, ClipMetadata};
 pub use traits::{AudioCaptureBackend, AudioEncoder, CaptureBackend, VideoEncoder};
+#[cfg(target_os = "windows")]
+pub use win_error::{format_windows_error_en, format_windows_hresult_en};
 
 #[cfg(test)]
 mod tests {

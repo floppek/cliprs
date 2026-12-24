@@ -813,7 +813,7 @@ mod windows_impl {
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
-    use cliprs_common::{ClipError, Result};
+    use cliprs_common::{format_windows_error_en, ClipError, Result};
     use image::imageops::{resize, FilterType};
     use image::RgbaImage;
     use windows::Win32::Media::MediaFoundation::{
@@ -823,8 +823,9 @@ mod windows_impl {
         MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
         MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
-        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
+        MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -1463,7 +1464,7 @@ mod windows_impl {
             let mut timestamp_hns = 0i64;
             let mut sample: Option<IMFSample> = None;
 
-            unsafe {
+            let read_res = unsafe {
                 reader.ReadSample(
                     MF_SOURCE_READER_ANY_STREAM.0 as u32,
                     0,
@@ -1472,10 +1473,31 @@ mod windows_impl {
                     Some(&mut timestamp_hns),
                     Some(&mut sample),
                 )
+            };
+            if let Err(err) = read_res {
+                tracing::warn!(
+                    error = %format_windows_error_en(&err),
+                    remaining_streams = pending_streams.len(),
+                    "IMFSourceReader::ReadSample(audio) failed; keeping already-decoded audio tracks"
+                );
+                break;
             }
-            .map_err(|e| {
-                ClipError::Editor(format!("IMFSourceReader::ReadSample(audio) failed: {e}"))
-            })?;
+
+            if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                let logical_track = accumulators.get(&stream_index).map(|a| a.track_index);
+                tracing::warn!(
+                    stream_index,
+                    track_index = ?logical_track,
+                    "MF_SOURCE_READERF_ERROR on preview audio stream; skipping failing track"
+                );
+                if let Some(acc) = accumulators.get_mut(&stream_index) {
+                    acc.resampler
+                        .finish(&mut acc.samples, MAX_PREVIEW_AUDIO_SAMPLES);
+                }
+                pending_streams.remove(&stream_index);
+                let _ = unsafe { reader.SetStreamSelection(stream_index, false) };
+                continue;
+            }
 
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
                 if let Some(acc) = accumulators.get_mut(&stream_index) {
@@ -1520,10 +1542,31 @@ mod windows_impl {
                 }
             }
 
-            let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }?;
+            let buffer: IMFMediaBuffer = match unsafe { sample.ConvertToContiguousBuffer() } {
+                Ok(buf) => buf,
+                Err(err) => {
+                    tracing::warn!(
+                        stream_index,
+                        error = %format_windows_error_en(&err),
+                        "ConvertToContiguousBuffer failed on preview audio stream; skipping failing track"
+                    );
+                    pending_streams.remove(&stream_index);
+                    let _ = unsafe { reader.SetStreamSelection(stream_index, false) };
+                    continue;
+                }
+            };
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut current_len: u32 = 0;
-            unsafe { buffer.Lock(&mut ptr, None, Some(&mut current_len)) }?;
+            if let Err(err) = unsafe { buffer.Lock(&mut ptr, None, Some(&mut current_len)) } {
+                tracing::warn!(
+                    stream_index,
+                    error = %format_windows_error_en(&err),
+                    "IMFMediaBuffer::Lock failed on preview audio stream; skipping failing track"
+                );
+                pending_streams.remove(&stream_index);
+                let _ = unsafe { reader.SetStreamSelection(stream_index, false) };
+                continue;
+            }
             let _unlock = BufferLockGuard(&buffer);
 
             if !ptr.is_null() && current_len > 0 {

@@ -19,6 +19,11 @@ pub const DEFAULT_AUTODETECT_INTERVAL: Duration = Duration::from_millis(250);
 /// (750 ms at the 250 ms polling cadence) so transient focus flickers do not wipe the buffer.
 pub const DEFAULT_STOP_HYSTERESIS_POLLS: u32 = 3;
 
+/// Default consecutive detections required before emitting [`AutoDetectEvent::GameStarted`]
+/// (500 ms at the 250 ms polling cadence) so brief screenshot/popup overlays never spin up
+/// D3D11/encoder resources and inflate RAM.
+pub const DEFAULT_START_HYSTERESIS_POLLS: u32 = 2;
+
 /// State transition emitted by [`GameAutoDetector`] when the active game changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoDetectEvent {
@@ -37,6 +42,9 @@ pub enum AutoDetectEvent {
 #[derive(Debug, Clone)]
 pub struct GameDetectorState {
     active: Option<CapturedWindowInfo>,
+    pending_start: Option<CapturedWindowInfo>,
+    pending_start_polls: u32,
+    start_hysteresis_polls: u32,
     missing_polls: u32,
     stop_hysteresis_polls: u32,
 }
@@ -49,8 +57,15 @@ impl Default for GameDetectorState {
 
 impl GameDetectorState {
     pub fn new(stop_hysteresis_polls: u32) -> Self {
+        Self::with_hysteresis(1, stop_hysteresis_polls)
+    }
+
+    pub fn with_hysteresis(start_hysteresis_polls: u32, stop_hysteresis_polls: u32) -> Self {
         Self {
             active: None,
+            pending_start: None,
+            pending_start_polls: 0,
+            start_hysteresis_polls: start_hysteresis_polls.max(1),
             missing_polls: 0,
             stop_hysteresis_polls: stop_hysteresis_polls.max(1),
         }
@@ -81,12 +96,30 @@ impl GameDetectorState {
         match (self.active.clone(), detected) {
             (None, None) => {
                 self.missing_polls = 0;
+                self.pending_start = None;
+                self.pending_start_polls = 0;
                 None
             }
             (None, Some(new_game)) => {
                 self.missing_polls = 0;
-                self.active = Some(new_game.clone());
-                Some(AutoDetectEvent::GameStarted(new_game))
+                let same_pending = self
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|p| is_same_game_instance(p, &new_game));
+                if same_pending {
+                    self.pending_start_polls = self.pending_start_polls.saturating_add(1);
+                } else {
+                    self.pending_start = Some(new_game.clone());
+                    self.pending_start_polls = 1;
+                }
+                if self.pending_start_polls >= self.start_hysteresis_polls {
+                    self.pending_start = None;
+                    self.pending_start_polls = 0;
+                    self.active = Some(new_game.clone());
+                    Some(AutoDetectEvent::GameStarted(new_game))
+                } else {
+                    None
+                }
             }
             (Some(prev), Some(curr)) => {
                 self.missing_polls = 0;
@@ -209,7 +242,8 @@ fn run_autodetect_loop(
     current: Arc<Mutex<Option<CapturedWindowInfo>>>,
     tx: Sender<AutoDetectEvent>,
 ) {
-    let mut state = GameDetectorState::new(stop_hysteresis_polls);
+    let mut state =
+        GameDetectorState::with_hysteresis(DEFAULT_START_HYSTERESIS_POLLS, stop_hysteresis_polls);
     let sleep_slice = Duration::from_millis(50);
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -331,5 +365,23 @@ mod tests {
             Some(AutoDetectEvent::GameStopped(roblox))
         );
         assert!(state.active_game().is_none());
+    }
+
+    #[test]
+    fn start_hysteresis_ignores_brief_popup_before_confirming_game() {
+        let mut state = GameDetectorState::with_hysteresis(2, 2);
+        let game = sample_game(404, 7777, "cs2.exe", "Counter-Strike 2");
+
+        // Single brief hit followed by miss must NOT emit GameStarted.
+        assert_eq!(state.update_with_liveness(Some(game.clone()), false), None);
+        assert_eq!(state.update_with_liveness(None, false), None);
+        assert!(state.active_game().is_none());
+
+        // Two consecutive hits confirm a real game session.
+        assert_eq!(state.update_with_liveness(Some(game.clone()), false), None);
+        assert_eq!(
+            state.update_with_liveness(Some(game.clone()), false),
+            Some(AutoDetectEvent::GameStarted(game))
+        );
     }
 }

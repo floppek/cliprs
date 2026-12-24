@@ -19,6 +19,10 @@ pub const STYLE_WS_POPUP: u32 = 0x8000_0000;
 pub const EX_STYLE_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 /// Win32 `WS_EX_NOACTIVATE` extended style bit (`0x0800_0000`).
 pub const EX_STYLE_WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+/// Win32 `WS_EX_TRANSPARENT` extended style bit (`0x0000_0020`).
+pub const EX_STYLE_WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+/// Win32 `WS_EX_LAYERED` extended style bit (`0x0008_0000`).
+pub const EX_STYLE_WS_EX_LAYERED: u32 = 0x0008_0000;
 
 /// Default pixel tolerance when comparing window bounds against monitor bounds.
 pub const FULLSCREEN_TOLERANCE_PX: i32 = 4;
@@ -168,6 +172,14 @@ impl WindowStyleFlags {
 
     pub const fn is_no_activate(&self) -> bool {
         (self.ex_style & EX_STYLE_WS_EX_NOACTIVATE) != 0
+    }
+
+    pub const fn is_transparent(&self) -> bool {
+        (self.ex_style & EX_STYLE_WS_EX_TRANSPARENT) != 0
+    }
+
+    pub const fn is_layered(&self) -> bool {
+        (self.ex_style & EX_STYLE_WS_EX_LAYERED) != 0
     }
 }
 
@@ -371,7 +383,9 @@ pub fn classify_window(
         && (is_excluded_window_class(class_name)
             || is_excluded_system_process(process_name)
             || flags.is_tool_window()
-            || flags.is_no_activate())
+            || flags.is_no_activate()
+            || flags.is_transparent()
+            || flags.is_layered())
     {
         return WindowClassification::Excluded;
     }
@@ -545,6 +559,46 @@ pub fn is_non_game_desktop_app(process_name: &str) -> bool {
             | "obs32"
             | "cliprs"
             | "cliprs-app"
+            // Screenshot, snipping, annotation, and screen-capture overlays
+            | "sharex"
+            | "snippingtool"
+            | "screenclippinghost"
+            | "screenclip"
+            | "lightshot"
+            | "greenshot"
+            | "flameshot"
+            | "gyazo"
+            | "picpick"
+            | "fscapture"
+            | "snagit32"
+            | "snagit64"
+            | "snagiteditor"
+            | "screentogif"
+            | "bandicam"
+            | "fraps"
+            | "action"
+            | "action_x64"
+            // GPU/OS overlays & utilities
+            | "nvcontainer"
+            | "nvidia overlay"
+            | "nvidia share"
+            | "radeonsoftware"
+            | "amdrsserv"
+            | "gamebar"
+            | "gamebarftserver"
+            | "steamwebhelper"
+            | "powertoys.colorpickerui"
+            | "powertoys.powerlauncher"
+            | "powertoys.cropandlock"
+            | "powertoys.advancedpaste"
+            | "powertoys.measuretool"
+            | "powertoys.zoomit"
+            | "zoomit"
+            | "zoomit64"
+            | "flow.launcher"
+            | "everything"
+            | "taskmgr"
+            | "systemsettings"
     )
 }
 
@@ -1269,5 +1323,71 @@ mod tests {
             ),
             WindowClassification::Excluded
         );
+    }
+
+    #[test]
+    fn excludes_screenshot_tools_and_layered_transparent_overlays() {
+        let mon = WindowRect::from_size(0, 0, 1920, 1080);
+        let work = WindowRect::from_size(0, 0, 1920, 1032);
+        let popup_flags = WindowStyleFlags {
+            style: STYLE_WS_POPUP,
+            ex_style: 0,
+            is_visible: true,
+            is_minimized: false,
+            is_cloaked: false,
+        };
+
+        for exe in [
+            "ShareX.exe",
+            "SnippingTool.exe",
+            "ScreenClippingHost.exe",
+            "Lightshot.exe",
+            "Greenshot.exe",
+            "flameshot.exe",
+            "PowerToys.ColorPickerUI.exe",
+            "GameBar.exe",
+            "steamwebhelper.exe",
+        ] {
+            let base = classify_window(
+                "WindowsForms10.Window.8",
+                exe,
+                mon,
+                mon,
+                work,
+                popup_flags,
+                &[],
+            );
+            let refined = refine_windows_classification(
+                base,
+                exe,
+                "WindowsForms10.Window.8",
+                "Region capture",
+                "",
+            );
+            assert!(
+                !refined.is_auto_game_candidate(),
+                "{exe} must not trigger game recording (got {refined:?})"
+            );
+        }
+
+        // Even an unknown process using WS_EX_LAYERED or WS_EX_TRANSPARENT is excluded.
+        for ex_style in [EX_STYLE_WS_EX_LAYERED, EX_STYLE_WS_EX_TRANSPARENT] {
+            let flags = WindowStyleFlags {
+                ex_style,
+                ..popup_flags
+            };
+            assert_eq!(
+                classify_window(
+                    "CustomOverlay",
+                    "unknown_tool.exe",
+                    mon,
+                    mon,
+                    work,
+                    flags,
+                    &[]
+                ),
+                WindowClassification::Excluded
+            );
+        }
     }
 }

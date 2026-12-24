@@ -3,9 +3,10 @@
 //! Uses `MFTEnumEx` against `MFT_CATEGORY_VIDEO_ENCODER` and classifies discovered MFTs
 //! by GPU vendor priority: **NVENC -> AMD AMF -> Intel QuickSync -> other hardware -> software**.
 
+use std::collections::HashSet;
 use std::ptr;
 
-use cliprs_common::{ClipError, EncoderPreference, Result, VideoCodec};
+use cliprs_common::{format_windows_error_en, ClipError, EncoderPreference, Result, VideoCodec};
 use tracing::{debug, warn};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFTransform, MFMediaType_Video, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute,
@@ -58,6 +59,22 @@ pub(crate) struct EnumeratedMft {
     pub activate: IMFActivate,
 }
 
+fn dedup_hardware_infos(infos: &mut Vec<HardwareEncoderInfo>) {
+    let mut seen = HashSet::new();
+    infos.retain(|e| seen.insert((e.friendly_name.clone(), e.vendor, e.is_hardware)));
+}
+
+fn dedup_enumerated_mfts(entries: &mut Vec<EnumeratedMft>) {
+    let mut seen = HashSet::new();
+    entries.retain(|e| {
+        seen.insert((
+            e.info.friendly_name.clone(),
+            e.info.vendor,
+            e.info.is_hardware,
+        ))
+    });
+}
+
 /// Enumerate all available hardware video encoder MFTs for `codec`, sorted by vendor priority
 /// (`NVENC -> AMD AMF -> Intel QuickSync -> other hardware`).
 pub fn available_hardware_encoders(codec: VideoCodec) -> Vec<HardwareEncoderInfo> {
@@ -65,10 +82,12 @@ pub fn available_hardware_encoders(codec: VideoCodec) -> Vec<HardwareEncoderInfo
         return Vec::new();
     };
     let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
-    enumerate_mfts_with_flags(codec, flags, true)
+    let mut infos: Vec<HardwareEncoderInfo> = enumerate_mfts_with_flags(codec, flags, true)
         .into_iter()
         .map(|entry| entry.info)
-        .collect()
+        .collect();
+    dedup_hardware_infos(&mut infos);
+    infos
 }
 
 /// Enumerate both hardware and software video encoder MFTs for `codec` (for GUI settings / diagnostics).
@@ -105,6 +124,7 @@ pub(crate) fn available_all_mf_encoders(codec: VideoCodec) -> Vec<HardwareEncode
             .cmp(&b.priority)
             .then_with(|| a.friendly_name.cmp(&b.friendly_name))
     });
+    dedup_hardware_infos(&mut results);
     results
 }
 
@@ -143,6 +163,8 @@ pub(crate) fn select_and_activate_mft(
         }
     }
 
+    dedup_enumerated_mfts(&mut candidates);
+
     if candidates.is_empty() {
         return Err(ClipError::Encoder(format!(
             "no Media Foundation video encoder MFT found for codec={codec}, preference={preference}"
@@ -161,12 +183,13 @@ pub(crate) fn select_and_activate_mft(
         match unsafe { candidate.activate.ActivateObject::<IMFTransform>() } {
             Ok(transform) => return Ok((candidate.info, candidate.activate, transform)),
             Err(err) => {
+                let err_text = format_windows_error_en(&err);
                 warn!(
                     name = %candidate.info.friendly_name,
-                    error = %err,
+                    error = %err_text,
                     "failed to activate candidate MFT; trying next candidate"
                 );
-                last_error = Some(format!("{}: {err}", candidate.info.friendly_name));
+                last_error = Some(format!("{}: {err_text}", candidate.info.friendly_name));
             }
         }
     }
@@ -283,4 +306,49 @@ fn read_friendly_name(activate: &IMFActivate) -> Option<String> {
         decoded
     };
     Some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(name: &str, vendor: EncoderVendor, is_hardware: bool) -> HardwareEncoderInfo {
+        HardwareEncoderInfo {
+            id: format!("mf-av1-{}", vendor.slug()),
+            friendly_name: name.to_string(),
+            codec: VideoCodec::Av1,
+            vendor,
+            preference: EncoderPreference::QuickSync,
+            is_hardware,
+            priority: 2,
+        }
+    }
+
+    #[test]
+    fn dedup_hardware_infos_removes_duplicate_mft_entries() {
+        let mut infos = vec![
+            mk(
+                "Intel® Hardware AV1 Encoder MFT",
+                EncoderVendor::QuickSync,
+                true,
+            ),
+            mk(
+                "Intel® Hardware AV1 Encoder MFT",
+                EncoderVendor::QuickSync,
+                true,
+            ),
+            mk(
+                "Intel® Hardware AV1 Encoder MFT",
+                EncoderVendor::QuickSync,
+                false,
+            ),
+            mk("NVIDIA H.264 Encoder MFT", EncoderVendor::Nvenc, true),
+        ];
+        dedup_hardware_infos(&mut infos);
+        assert_eq!(infos.len(), 3);
+        assert_eq!(infos[0].friendly_name, "Intel® Hardware AV1 Encoder MFT");
+        assert!(infos[0].is_hardware);
+        assert!(!infos[1].is_hardware);
+        assert_eq!(infos[2].friendly_name, "NVIDIA H.264 Encoder MFT");
+    }
 }

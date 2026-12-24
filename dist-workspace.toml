@@ -1,4 +1,4 @@
-# Standalone cargo-dist configuration for native desktop releases of `cliprs` v0.3.1.
+# Standalone cargo-dist configuration for native desktop releases of `cliprs` v0.3.2.
 # See: https://opensource.axo.dev/cargo-dist/book/
 
 [workspace]

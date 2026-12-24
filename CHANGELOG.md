@@ -2,6 +2,28 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.2] - 2026-12-24
+
+### New
+- Trim & compress support for WebM (AV1) clips.
+- Codec, resolution & FPS badges in Library.
+- Manual **Check for updates** button in Settings → About.
+
+### Fixed
+- Fixed a crash when checking for updates.
+- Improved game detection (ignores overlays and utility windows).
+- Fixed fallback to desktop capture when a game closes during startup.
+- Fixed duplicate encoders in Settings and mixed-language Windows errors.
+- Improved audio error handling in the Editor and WebM trim accuracy.
+
+### Performance
+- Switched to a lighter renderer (~25% smaller binary, significantly lower RAM usage).
+- Much faster Library startup with WebM clips and lower idle CPU/disk usage.
+- Smoother AV1 recording on dual-GPU systems.
+
+### Other
+- Windows & macOS only for now (Linux support paused).
+
 ## [0.3.1] - 2026-12-23
 
 ### Added

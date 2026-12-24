@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-blue)](https://github.com/floppek/cliprs/releases/tag/v0.3.1)
+[![Release v0.3.2](https://img.shields.io/badge/release-v0.3.2-blue)](https://github.com/floppek/cliprs/releases/tag/v0.3.2)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -19,10 +19,10 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 ## Download
 
-Grab the latest build (`v0.3.1`) from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/tag/v0.3.1):
+Grab the latest build (`v0.3.2`) from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/tag/v0.3.2):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.1-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.1-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.2-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.2-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >
@@ -87,7 +87,7 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 ## Good to Know
 
 - **AV1 on hybrid GPUs (Windows):** GPUs without native AV1 encoding (e.g., RTX 3070 + Intel UHD 770) fall back to cross-GPU staging (~26–35 fps at 1080p). Use **H.264** or **HEVC** on those systems for zero-copy 60 fps.
-- **WebM support:** Library, thumbnails, and playback support `.webm`; `trim` and `compress` currently support `.mp4` only.
+- **WebM support:** Library, thumbnails, playback, trim, and Discord compression all support `.webm` (trim/compress use `ffmpeg` on Windows).
 - **FFmpeg:** Only needed for AV1/Opus/WebM on Windows; H.264/HEVC MP4 workflows are completely zero-FFmpeg on Windows. Required on macOS.
 
 ---
@@ -103,7 +103,7 @@ cargo test --workspace
 cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
-./scripts/bundle-macos.sh --dmg --tag v0.3.1
+./scripts/bundle-macos.sh --dmg --tag v0.3.2
 ```
 
 </details>

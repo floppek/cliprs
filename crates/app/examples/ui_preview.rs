@@ -200,8 +200,8 @@ impl eframe::App for PreviewApp {
         }
     }
 
-    fn on_exit(&mut self) {
-        self.inner.on_exit();
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.inner.on_exit(gl);
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }

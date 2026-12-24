@@ -5,7 +5,7 @@
 # Usage:
 #   ./scripts/bundle-macos.sh                  # Build dist/Cliprs.app
 #   ./scripts/bundle-macos.sh --dmg            # Build dist/Cliprs.app + .dmg installer
-#   ./scripts/bundle-macos.sh --dmg --tag v0.3.1
+#   ./scripts/bundle-macos.sh --dmg --tag v0.3.2
 
 set -euo pipefail
 
@@ -33,7 +33,7 @@ Build a double-clickable macOS Cliprs.app bundle and optional .dmg installer.
 Options:
   --local           Use a separate Cliprs Local identity for development
   --dmg             Also package a compressed .dmg with an Applications symlink
-  --tag <label>     Override version/tag label used in the DMG filename (e.g. v0.3.1)
+  --tag <label>     Override version/tag label used in the DMG filename (e.g. v0.3.2)
   --target <triple> Optional Cargo target triple (defaults to host architecture)
   --skip-build      Skip `cargo build --release` and reuse existing release binary
   -h, --help        Show this help message

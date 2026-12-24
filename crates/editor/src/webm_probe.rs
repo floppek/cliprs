@@ -4,7 +4,7 @@
 //! `SimpleBlock` headers without loading video/audio payloads into memory.
 
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use cliprs_common::{AudioCodec, AudioTrackInfo, AudioTrackKind, ClipError, Result, VideoCodec};
@@ -49,11 +49,12 @@ pub(crate) fn is_webm_path(path: &Path) -> bool {
 
 /// Probe a `.webm` clip on disk without spawning FFmpeg or loading media payloads into RAM.
 pub fn probe_webm(path: &Path) -> Result<ClipProbe> {
-    let file = File::open(path)
+    // Use unbuffered `File` so seeking past `Cluster` payloads reads 0 payload bytes instead of
+    // discarding/refilling a 64 KiB `BufReader` buffer on every `SimpleBlock`.
+    let mut file = File::open(path)
         .map_err(|e| ClipError::Editor(format!("failed to open WebM '{}': {e}", path.display())))?;
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    parse_webm_reader(&mut reader, file_size)
+    parse_webm_reader(&mut file, file_size)
 }
 
 fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<ClipProbe> {

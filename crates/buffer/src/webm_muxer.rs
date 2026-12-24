@@ -242,7 +242,11 @@ fn build_webm_bytes(
         push_uint(&mut a_entry, ID_TRACK_TYPE, 2); // audio
         push_str(&mut a_entry, ID_TRACK_NAME, track.kind.label());
         push_str(&mut a_entry, ID_CODEC_ID, "A_OPUS");
-        push_uint(&mut a_entry, ID_CODEC_DELAY, 6_500_000);
+        push_uint(
+            &mut a_entry,
+            ID_CODEC_DELAY,
+            opus_codec_delay_ns(track.audio_specific_config.as_deref()),
+        );
         push_uint(&mut a_entry, ID_SEEK_PRE_ROLL, 80_000_000);
         if let Some(cfg) = &track.audio_specific_config {
             if !cfg.is_empty() {
@@ -437,6 +441,19 @@ fn push_bytes(out: &mut Vec<u8>, id: u32, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Derive Matroska `CodecDelay` (nanoseconds) from an `OpusHead` header's little-endian
+/// `pre_skip` field at bytes `10..12` (in 48 kHz samples), defaulting to `6_500_000` ns
+/// (RFC 7845 typical 312 samples @ 48 kHz).
+fn opus_codec_delay_ns(audio_specific_config: Option<&[u8]>) -> u64 {
+    if let Some(cfg) = audio_specific_config {
+        if cfg.starts_with(b"OpusHead") && cfg.len() >= 12 {
+            let pre_skip = u16::from_le_bytes([cfg[10], cfg[11]]) as u64;
+            return pre_skip.saturating_mul(1_000_000_000) / 48_000;
+        }
+    }
+    6_500_000
+}
+
 fn push_simple_block(
     out: &mut Vec<u8>,
     track_num: u8,
@@ -510,5 +527,23 @@ mod tests {
         assert_eq!(&raw[0..4], &[0x1A, 0x45, 0xDF, 0xA3]); // EBML magic
         assert!(raw.windows(4).any(|w| w == b"webm"));
         assert!(raw.windows(5).any(|w| w == b"V_AV1"));
+    }
+
+    #[test]
+    fn opus_codec_delay_reads_pre_skip_from_opus_head() {
+        // Default fallback when absent or malformed.
+        assert_eq!(opus_codec_delay_ns(None), 6_500_000);
+        assert_eq!(opus_codec_delay_ns(Some(b"Opus")), 6_500_000);
+
+        // RFC 7845 OpusHead: magic (8) + version (1) + channels (1) + pre_skip LE u16 (2).
+        let mut head = [0u8; 19];
+        head[0..8].copy_from_slice(b"OpusHead");
+        head[8] = 1;
+        head[9] = 2;
+        head[10..12].copy_from_slice(&384u16.to_le_bytes());
+        assert_eq!(opus_codec_delay_ns(Some(&head)), 8_000_000);
+
+        head[10..12].copy_from_slice(&312u16.to_le_bytes());
+        assert_eq!(opus_codec_delay_ns(Some(&head)), 6_500_000);
     }
 }

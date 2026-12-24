@@ -292,67 +292,151 @@ pub fn bgra_to_nv12(bgra: &[u8], stride: u32, width: u32, height: u32) -> Vec<u8
     }
     let w = (width & !1) as usize;
     let h = (height & !1) as usize;
+    let mut nv12 = vec![0u8; w * h * 3 / 2];
+    bgra_to_nv12_into_slice(bgra, stride, width, height, &mut nv12);
+    nv12
+}
+
+/// Single-pass BGRA8888 -> NV12 converter writing directly into a caller-supplied slice.
+///
+/// Reads each 2x2 BGRA pixel block **once** (computing 4 Y luma samples and 1 averaged Cb/Cr
+/// chroma pair together), avoiding a second pass over uncached/write-combined GPU staging memory
+/// and avoiding per-frame heap allocations.
+pub fn bgra_to_nv12_into_slice(
+    bgra: &[u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    dst_nv12: &mut [u8],
+) {
+    if width < 2 || height < 2 {
+        return;
+    }
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
     let stride = stride as usize;
     let y_plane_len = w * h;
-    let uv_plane_len = y_plane_len / 2;
-    let mut nv12 = vec![0u8; y_plane_len + uv_plane_len];
+    let required = y_plane_len + y_plane_len / 2;
+    debug_assert!(dst_nv12.len() >= required);
+    let (y_plane, uv_plane) = dst_nv12[..required].split_at_mut(y_plane_len);
 
-    let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
-
-    // Compute Y plane (BT.709 limited range).
-    for y in 0..h {
-        let row_src = y * stride;
-        let row_dst = y * w;
-        for x in 0..w {
-            let p = row_src + x * 4;
-            let b = i32::from(bgra[p]);
-            let g = i32::from(bgra[p + 1]);
-            let r = i32::from(bgra[p + 2]);
-            y_plane[row_dst + x] = rgb_to_y_bt709(r, g, b);
-        }
-    }
-
-    // Compute subsampled 2x2 interleaved Cb/Cr (UV) plane.
     for by in 0..(h / 2) {
         let sy0 = by * 2;
-        let sy1 = sy0 + 1;
         let row0 = sy0 * stride;
-        let row1 = sy1 * stride;
+        let row1 = row0 + stride;
+        let y_row0 = sy0 * w;
         let uv_row = by * w;
+
+        let src_row0 = &bgra[row0..row0 + w * 4];
+        let src_row1 = &bgra[row1..row1 + w * 4];
+        let (dst_y0, dst_y1) = y_plane[y_row0..y_row0 + w * 2].split_at_mut(w);
+        let dst_uv = &mut uv_plane[uv_row..uv_row + w];
+
         for bx in 0..(w / 2) {
-            let sx0 = bx * 2;
-            let sx1 = sx0 + 1;
-            let p00 = row0 + sx0 * 4;
-            let p01 = row0 + sx1 * 4;
-            let p10 = row1 + sx0 * 4;
-            let p11 = row1 + sx1 * 4;
+            let sx = bx * 2;
+            let p = sx * 4;
 
-            let b = (i32::from(bgra[p00])
-                + i32::from(bgra[p01])
-                + i32::from(bgra[p10])
-                + i32::from(bgra[p11])
-                + 2)
-                >> 2;
-            let g = (i32::from(bgra[p00 + 1])
-                + i32::from(bgra[p01 + 1])
-                + i32::from(bgra[p10 + 1])
-                + i32::from(bgra[p11 + 1])
-                + 2)
-                >> 2;
-            let r = (i32::from(bgra[p00 + 2])
-                + i32::from(bgra[p01 + 2])
-                + i32::from(bgra[p10 + 2])
-                + i32::from(bgra[p11 + 2])
-                + 2)
-                >> 2;
+            let b00 = i32::from(src_row0[p]);
+            let g00 = i32::from(src_row0[p + 1]);
+            let r00 = i32::from(src_row0[p + 2]);
+            let b01 = i32::from(src_row0[p + 4]);
+            let g01 = i32::from(src_row0[p + 5]);
+            let r01 = i32::from(src_row0[p + 6]);
 
+            let b10 = i32::from(src_row1[p]);
+            let g10 = i32::from(src_row1[p + 1]);
+            let r10 = i32::from(src_row1[p + 2]);
+            let b11 = i32::from(src_row1[p + 4]);
+            let g11 = i32::from(src_row1[p + 5]);
+            let r11 = i32::from(src_row1[p + 6]);
+
+            dst_y0[sx] = rgb_to_y_bt709(r00, g00, b00);
+            dst_y0[sx + 1] = rgb_to_y_bt709(r01, g01, b01);
+            dst_y1[sx] = rgb_to_y_bt709(r10, g10, b10);
+            dst_y1[sx + 1] = rgb_to_y_bt709(r11, g11, b11);
+
+            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
             let (cb, cr) = rgb_to_cbcr_bt709(r, g, b);
-            uv_plane[uv_row + bx * 2] = cb;
-            uv_plane[uv_row + bx * 2 + 1] = cr;
+            dst_uv[sx] = cb;
+            dst_uv[sx + 1] = cr;
         }
     }
+}
 
-    nv12
+/// Fused single-pass nearest-neighbor scale + BGRA8888 -> NV12 conversion writing directly into
+/// `dst_nv12` with zero intermediate heap allocation.
+pub fn bgra_scale_to_nv12_into_slice(
+    bgra: &[u8],
+    stride: u32,
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    dst_nv12: &mut [u8],
+) {
+    if dst_width < 2 || dst_height < 2 || src_width == 0 || src_height == 0 {
+        return;
+    }
+    let w = (dst_width & !1) as usize;
+    let h = (dst_height & !1) as usize;
+    let sw = src_width as usize;
+    let sh = src_height as usize;
+    let stride = stride as usize;
+    let y_plane_len = w * h;
+    let required = y_plane_len + y_plane_len / 2;
+    debug_assert!(dst_nv12.len() >= required);
+    let (y_plane, uv_plane) = dst_nv12[..required].split_at_mut(y_plane_len);
+
+    // Precompute horizontal source pixel byte offsets (saves per-pixel integer division).
+    let x_map: Vec<usize> = (0..w).map(|x| ((x * sw) / w) * 4).collect();
+
+    for by in 0..(h / 2) {
+        let dy0 = by * 2;
+        let dy1 = dy0 + 1;
+        let row0 = ((dy0 * sh) / h) * stride;
+        let row1 = ((dy1 * sh) / h) * stride;
+        let y_row0 = dy0 * w;
+        let uv_row = by * w;
+
+        let src_row0 = &bgra[row0..row0 + sw * 4];
+        let src_row1 = &bgra[row1..row1 + sw * 4];
+        let (dst_y0, dst_y1) = y_plane[y_row0..y_row0 + w * 2].split_at_mut(w);
+        let dst_uv = &mut uv_plane[uv_row..uv_row + w];
+
+        for bx in 0..(w / 2) {
+            let sx = bx * 2;
+            let px0 = x_map[sx];
+            let px1 = x_map[sx + 1];
+
+            let b00 = i32::from(src_row0[px0]);
+            let g00 = i32::from(src_row0[px0 + 1]);
+            let r00 = i32::from(src_row0[px0 + 2]);
+            let b01 = i32::from(src_row0[px1]);
+            let g01 = i32::from(src_row0[px1 + 1]);
+            let r01 = i32::from(src_row0[px1 + 2]);
+
+            let b10 = i32::from(src_row1[px0]);
+            let g10 = i32::from(src_row1[px0 + 1]);
+            let r10 = i32::from(src_row1[px0 + 2]);
+            let b11 = i32::from(src_row1[px1]);
+            let g11 = i32::from(src_row1[px1 + 1]);
+            let r11 = i32::from(src_row1[px1 + 2]);
+
+            dst_y0[sx] = rgb_to_y_bt709(r00, g00, b00);
+            dst_y0[sx + 1] = rgb_to_y_bt709(r01, g01, b01);
+            dst_y1[sx] = rgb_to_y_bt709(r10, g10, b10);
+            dst_y1[sx + 1] = rgb_to_y_bt709(r11, g11, b11);
+
+            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let (cb, cr) = rgb_to_cbcr_bt709(r, g, b);
+            dst_uv[sx] = cb;
+            dst_uv[sx + 1] = cr;
+        }
+    }
 }
 
 #[inline]

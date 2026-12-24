@@ -403,20 +403,42 @@ where
         }
     }
 
-    let demuxed = parse_mp4(input)?;
-    let input_size_bytes = demuxed.file_size;
+    let is_webm = crate::webm_probe::is_webm_path(input);
+    let (input_size_bytes, src_duration, src_width, src_height, src_fps, audio_track_ids) =
+        if is_webm {
+            let probe = crate::webm_probe::probe_webm(input)?;
+            let ids: Vec<u8> = probe.audio_tracks.iter().map(|t| t.track_id).collect();
+            (
+                probe.size_bytes,
+                probe.duration_secs,
+                probe.width,
+                probe.height,
+                probe.fps,
+                ids,
+            )
+        } else {
+            let demuxed = parse_mp4(input)?;
+            let ids: Vec<u8> = demuxed.audio_tracks.iter().map(|t| t.track_id).collect();
+            (
+                demuxed.file_size,
+                demuxed.duration_secs,
+                demuxed.video.width,
+                demuxed.video.height,
+                demuxed.video.fps,
+                ids,
+            )
+        };
 
     let effective_duration = match options.trim_range {
-        Some((start, end)) => (end.min(demuxed.duration_secs) - start).max(0.1),
-        None => demuxed.duration_secs,
+        Some((start, end)) => (end.min(src_duration) - start).max(0.1),
+        None => src_duration,
     };
 
-    let active_audio_indices: Vec<usize> = demuxed
-        .audio_tracks
+    let active_audio_indices: Vec<usize> = audio_track_ids
         .iter()
         .enumerate()
-        .filter(|(_, t)| match &options.enabled_audio_tracks {
-            Some(allowed) => allowed.contains(&t.track_id),
+        .filter(|(_, id)| match &options.enabled_audio_tracks {
+            Some(allowed) => allowed.contains(id),
             None => true,
         })
         .map(|(idx, _)| idx)
@@ -425,9 +447,9 @@ where
     let target = CompressionTarget {
         duration_secs: effective_duration,
         target_size_mb: options.target_size_mb,
-        source_width: demuxed.video.width,
-        source_height: demuxed.video.height,
-        source_fps: demuxed.video.fps.clamp(1.0, 240.0) as f32,
+        source_width: src_width,
+        source_height: src_height,
+        source_fps: src_fps.clamp(1.0, 240.0) as f32,
         audio_tracks: active_audio_indices.len() as u32,
         mix_audio_to_single_track: options.mix_audio_to_single_track,
     };
@@ -441,16 +463,29 @@ where
         attempts += 1;
 
         #[cfg(target_os = "windows")]
-        let output_size_bytes = transcode_windows_mf(
-            input,
-            output,
-            &plan,
-            effective_duration,
-            &active_audio_indices,
-            options.mix_audio_to_single_track,
-            options.trim_range,
-            &mut progress_cb,
-        )?;
+        let output_size_bytes = if is_webm {
+            transcode_ffmpeg_two_pass(
+                input,
+                output,
+                &plan,
+                effective_duration,
+                &active_audio_indices,
+                options.mix_audio_to_single_track,
+                options.trim_range,
+                &mut progress_cb,
+            )?
+        } else {
+            transcode_windows_mf(
+                input,
+                output,
+                &plan,
+                effective_duration,
+                &active_audio_indices,
+                options.mix_audio_to_single_track,
+                options.trim_range,
+                &mut progress_cb,
+            )?
+        };
 
         #[cfg(not(target_os = "windows"))]
         let output_size_bytes = transcode_ffmpeg_two_pass(
@@ -1453,10 +1488,9 @@ fn enumerate_mf_streams(
 }
 
 // ============================================================================
-// Non-Windows Two-Pass VBR Compression Engine (`ffmpeg` libx264 + AAC)
+// Two-Pass VBR Compression Engine (`ffmpeg` libx264 + AAC; non-Windows & WebM)
 // ============================================================================
 
-#[cfg(not(target_os = "windows"))]
 #[allow(clippy::too_many_arguments)]
 fn transcode_ffmpeg_two_pass<F>(
     input: &Path,
@@ -1515,6 +1549,12 @@ where
         |pass_num: u8, progress_offset: f32, progress_span: f32, cb: &mut F| -> Result<()> {
             let mut cmd = Command::new(&ffmpeg);
             cliprs_common::force_english_locale(&mut cmd);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             cmd.args(["-y", "-v", "error", "-progress", "pipe:1"]);
 
             if let Some((start, end)) = trim_range {
@@ -1544,7 +1584,12 @@ where
                     .args(["-pass", "1"])
                     .arg("-passlogfile")
                     .arg(&passlog_prefix)
-                    .args(["-an", "-f", "null", "/dev/null"]);
+                    .args([
+                        "-an",
+                        "-f",
+                        "null",
+                        if cfg!(windows) { "NUL" } else { "/dev/null" },
+                    ]);
             } else {
                 // Pass 2: include video + mixed or preserved audio tracks with `+faststart`.
                 let mix_multiple = mix_audio_to_single_track

@@ -11,8 +11,9 @@ use std::ptr;
 
 use bytes::Bytes;
 use cliprs_common::{
-    CapturedFrame, ClipError, D3D11DeviceHandle, EncodedVideoPacket, EncoderConfig, FramePayload,
-    ResolutionPreset, Result, VideoCodec, VideoEncoder,
+    format_windows_error_en, format_windows_hresult_en, CapturedFrame, ClipError,
+    D3D11DeviceHandle, EncodedVideoPacket, EncoderConfig, FramePayload, ResolutionPreset, Result,
+    VideoCodec, VideoEncoder,
 };
 use tracing::{debug, info};
 use windows::Win32::Foundation::{E_NOTIMPL, HMODULE};
@@ -50,7 +51,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows_core::Interface;
 
-use crate::fallback::{bgra_to_nv12, scale_bgra_nearest};
+use crate::fallback::{bgra_scale_to_nv12_into_slice, bgra_to_nv12_into_slice};
 use crate::nal::{contains_keyframe, normalize_to_4byte_annex_b, ParameterSetCache};
 
 use super::enumerate::{select_and_activate_mft, HardwareEncoderInfo};
@@ -80,24 +81,31 @@ impl Drop for ActivateShutdownGuard {
     }
 }
 
-/// Cached CPU-readable staging surface allocated ONLY when the encoder falls back
-/// to a non-D3D software MFT (`uses_d3d_surfaces == false`) and receives GPU WGC textures.
+/// Double-buffered CPU-readable staging surfaces allocated when the encoder uses a
+/// cross-GPU or software MFT (`uses_d3d_surfaces == false`) and receives GPU WGC textures.
+///
+/// Issuing `CopyResource` to `textures[write_idx]` while mapping `textures[1 - write_idx]`
+/// overlaps async PCIe readback with single-pass BGRA -> NV12 conversion directly into the
+/// destination `IMFMediaBuffer` with zero intermediate heap allocation.
 struct CpuReadbackStaging {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    texture: ID3D11Texture2D,
+    textures: [ID3D11Texture2D; 2],
+    write_idx: usize,
+    primed: bool,
 }
 
 impl CpuReadbackStaging {
-    fn read_bgra_to_nv12(
+    fn read_bgra_into_nv12_slice(
         slot: &mut Option<Self>,
         src_tex: &ID3D11Texture2D,
         output_width: u32,
         output_height: u32,
-    ) -> Result<Vec<u8>> {
+        dst_nv12: &mut [u8],
+    ) -> Result<()> {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `src_tex` is a valid `ID3D11Texture2D`.
         unsafe { src_tex.GetDesc(&mut src_desc) };
@@ -129,7 +137,7 @@ impl CpuReadbackStaging {
         };
 
         if needs_alloc {
-            // SAFETY: Acquiring immediate context and creating a CPU-readable staging texture.
+            // SAFETY: Acquiring immediate context and creating two CPU-readable staging textures.
             let context = unsafe { src_device.GetImmediateContext() }.map_err(|e| {
                 ClipError::Encoder(format!("ID3D11Device::GetImmediateContext failed: {e}"))
             })?;
@@ -148,47 +156,66 @@ impl CpuReadbackStaging {
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                 MiscFlags: 0,
             };
-            let mut staging_opt: Option<ID3D11Texture2D> = None;
-            unsafe { src_device.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt)) }
-                .map_err(|e| {
-                    ClipError::Encoder(format!(
-                        "CreateTexture2D (software MFT staging readback) failed: {e}"
-                    ))
-                })?;
-            let texture = staging_opt.ok_or_else(|| {
-                ClipError::Encoder("CreateTexture2D returned null staging texture".to_string())
-            })?;
+            let create_one = || -> Result<ID3D11Texture2D> {
+                let mut staging_opt: Option<ID3D11Texture2D> = None;
+                unsafe { src_device.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt)) }
+                    .map_err(|e| {
+                        ClipError::Encoder(format!(
+                            "CreateTexture2D (software MFT staging readback) failed: {e}"
+                        ))
+                    })?;
+                staging_opt.ok_or_else(|| {
+                    ClipError::Encoder("CreateTexture2D returned null staging texture".to_string())
+                })
+            };
+            let tex0 = create_one()?;
+            let tex1 = create_one()?;
             *slot = Some(Self {
                 device: src_device,
                 context,
                 width: src_desc.Width,
                 height: src_desc.Height,
                 format: src_desc.Format,
-                texture,
+                textures: [tex0, tex1],
+                write_idx: 0,
+                primed: false,
             });
         }
 
-        let staging = slot.as_ref().expect("allocated above");
+        let staging = slot.as_mut().expect("allocated above");
         let src_res: ID3D11Resource = src_tex.cast().map_err(|e| {
             ClipError::Encoder(format!("cast src texture to ID3D11Resource failed: {e}"))
         })?;
-        let dst_res: ID3D11Resource = staging.texture.cast().map_err(|e| {
+        let copy_idx = staging.write_idx;
+        let read_idx = if staging.primed {
+            1 - copy_idx
+        } else {
+            copy_idx
+        };
+        let copy_res: ID3D11Resource = staging.textures[copy_idx].cast().map_err(|e| {
             ClipError::Encoder(format!(
                 "cast staging texture to ID3D11Resource failed: {e}"
+            ))
+        })?;
+        let read_res: ID3D11Resource = staging.textures[read_idx].cast().map_err(|e| {
+            ClipError::Encoder(format!(
+                "cast staging read texture to ID3D11Resource failed: {e}"
             ))
         })?;
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: Both resources belong to `staging.device` with identical dimensions and format.
         unsafe {
-            staging.context.CopyResource(&dst_res, &src_res);
+            staging.context.CopyResource(&copy_res, &src_res);
             staging
                 .context
-                .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(&read_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| {
                     ClipError::Encoder(format!("ID3D11DeviceContext::Map (staging) failed: {e}"))
                 })?;
         }
+        staging.primed = true;
+        staging.write_idx = 1 - copy_idx;
 
         let min_row_pitch = staging.width.saturating_mul(4);
         let nv12_res = if mapped.pData.is_null() || mapped.RowPitch < min_row_pitch {
@@ -202,54 +229,73 @@ impl CpuReadbackStaging {
             // SAFETY: Mapped staging subresource is readable for `RowPitch * height` bytes until `Unmap`.
             let src_slice =
                 unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes) };
-            Ok(bgra_frame_to_nv12(
+            bgra_frame_to_nv12_into_slice(
                 src_slice,
                 mapped.RowPitch,
                 staging.width,
                 staging.height,
                 output_width,
                 output_height,
-            ))
+                dst_nv12,
+            );
+            Ok(())
         };
 
         // SAFETY: Paired 1-to-1 with the successful `Map` above on every exit path.
-        unsafe { staging.context.Unmap(&dst_res, 0) };
+        unsafe { staging.context.Unmap(&read_res, 0) };
         nv12_res
     }
 }
 
-fn bgra_frame_to_nv12(
+fn bgra_frame_to_nv12_into_slice(
     bgra: &[u8],
     stride: u32,
     src_width: u32,
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
-) -> Vec<u8> {
+    dst_nv12: &mut [u8],
+) {
     if src_width == dst_width && src_height == dst_height {
-        bgra_to_nv12(bgra, stride, dst_width, dst_height)
+        bgra_to_nv12_into_slice(bgra, stride, dst_width, dst_height, dst_nv12);
     } else {
-        let scaled = scale_bgra_nearest(bgra, stride, src_width, src_height, dst_width, dst_height);
-        bgra_to_nv12(&scaled, dst_width * 4, dst_width, dst_height)
+        bgra_scale_to_nv12_into_slice(
+            bgra, stride, src_width, src_height, dst_width, dst_height, dst_nv12,
+        );
     }
 }
 
 /// Inspect an async Media Foundation event's type and status, failing fast on `MEError`
 /// or any failing HRESULT status instead of hanging in an event loop.
-fn inspect_async_event(event: &IMFMediaEvent) -> Result<u32> {
+fn inspect_async_event(
+    event: &IMFMediaEvent,
+    width: u32,
+    height: u32,
+    is_async: bool,
+) -> Result<u32> {
     // SAFETY: Reading event type and HRESULT status from a valid `IMFMediaEvent`.
-    let event_type = unsafe { event.GetType() }
-        .map_err(|e| ClipError::Encoder(format!("IMFMediaEvent::GetType failed: {e}")))?;
-    let status = unsafe { event.GetStatus() }
-        .map_err(|e| ClipError::Encoder(format!("IMFMediaEvent::GetStatus failed: {e}")))?;
+    let event_type = unsafe { event.GetType() }.map_err(|e| {
+        ClipError::Encoder(format!(
+            "IMFMediaEvent::GetType failed: {}",
+            format_windows_error_en(&e)
+        ))
+    })?;
+    let status = unsafe { event.GetStatus() }.map_err(|e| {
+        ClipError::Encoder(format!(
+            "IMFMediaEvent::GetStatus failed: {}",
+            format_windows_error_en(&e)
+        ))
+    })?;
     if status.is_err() {
         return Err(ClipError::Encoder(format!(
-            "async MFT reported error status {status:?} (event_type={event_type})"
+            "async MFT reported error status {} (event_type={event_type}, size={width}x{height}, is_async={is_async})",
+            format_windows_hresult_en(status.0)
         )));
     }
     if event_type == MEError.0 as u32 {
         return Err(ClipError::Encoder(format!(
-            "async MFT reported MEError (status={status:?})"
+            "async MFT reported MEError (status={}, size={width}x{height}, is_async={is_async})",
+            format_windows_hresult_en(status.0)
         )));
     }
     Ok(event_type)
@@ -619,52 +665,66 @@ impl MfVideoEncoder {
             unsafe { sample.AddBuffer(&buffer) }
                 .map_err(|e| ClipError::Encoder(format!("IMFSample::AddBuffer failed: {e}")))?;
         } else {
-            let nv12 = match &frame.payload {
-                FramePayload::CpuBgra { stride, data } => {
-                    if frame.width == 0 || frame.height == 0 {
-                        return Err(ClipError::InvalidArgument(format!(
-                            "frame dimensions must be non-zero, got {}x{}",
-                            frame.width, frame.height
-                        )));
-                    }
-                    let min_stride = frame.width.saturating_mul(4);
-                    if *stride < min_stride {
-                        return Err(ClipError::InvalidArgument(format!(
-                            "BGRA stride {stride} is smaller than width * 4 ({min_stride})"
-                        )));
-                    }
-                    let required = (*stride as usize).saturating_mul(frame.height as usize);
-                    if data.len() < required {
-                        return Err(ClipError::InvalidArgument(format!(
-                            "BGRA buffer length {} is smaller than stride * height ({required})",
-                            data.len()
-                        )));
-                    }
-                    bgra_frame_to_nv12(
-                        data,
-                        *stride,
-                        frame.width,
-                        frame.height,
-                        self.output_width,
-                        self.output_height,
-                    )
-                }
-                FramePayload::D3D11Texture(tex_handle) => CpuReadbackStaging::read_bgra_to_nv12(
-                    &mut rt.cpu_readback_staging,
-                    tex_handle.texture(),
-                    self.output_width,
-                    self.output_height,
-                )?,
-            };
-
-            let buffer = unsafe { MFCreateMemoryBuffer(nv12.len() as u32) }
+            let nv12_len = (self.output_width as usize)
+                .saturating_mul(self.output_height as usize)
+                .saturating_mul(3)
+                / 2;
+            let buffer = unsafe { MFCreateMemoryBuffer(nv12_len as u32) }
                 .map_err(|e| ClipError::Encoder(format!("MFCreateMemoryBuffer failed: {e}")))?;
+
+            let mut dst_ptr: *mut u8 = ptr::null_mut();
+            unsafe { buffer.Lock(&mut dst_ptr, None, None)? };
+            let write_res = {
+                // SAFETY: Locked `IMFMediaBuffer` provides `nv12_len` writable bytes until `Unlock`.
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, nv12_len) };
+                match &frame.payload {
+                    FramePayload::CpuBgra { stride, data } => {
+                        if frame.width == 0 || frame.height == 0 {
+                            Err(ClipError::InvalidArgument(format!(
+                                "frame dimensions must be non-zero, got {}x{}",
+                                frame.width, frame.height
+                            )))
+                        } else {
+                            let min_stride = frame.width.saturating_mul(4);
+                            let required = (*stride as usize).saturating_mul(frame.height as usize);
+                            if *stride < min_stride {
+                                Err(ClipError::InvalidArgument(format!(
+                                    "BGRA stride {stride} is smaller than width * 4 ({min_stride})"
+                                )))
+                            } else if data.len() < required {
+                                Err(ClipError::InvalidArgument(format!(
+                                    "BGRA buffer length {} is smaller than stride * height ({required})",
+                                    data.len()
+                                )))
+                            } else {
+                                bgra_frame_to_nv12_into_slice(
+                                    data,
+                                    *stride,
+                                    frame.width,
+                                    frame.height,
+                                    self.output_width,
+                                    self.output_height,
+                                    dst_slice,
+                                );
+                                Ok(())
+                            }
+                        }
+                    }
+                    FramePayload::D3D11Texture(tex_handle) => {
+                        CpuReadbackStaging::read_bgra_into_nv12_slice(
+                            &mut rt.cpu_readback_staging,
+                            tex_handle.texture(),
+                            self.output_width,
+                            self.output_height,
+                            dst_slice,
+                        )
+                    }
+                }
+            };
+            unsafe { buffer.Unlock()? };
+            write_res?;
             unsafe {
-                let mut dst_ptr: *mut u8 = ptr::null_mut();
-                buffer.Lock(&mut dst_ptr, None, None)?;
-                ptr::copy_nonoverlapping(nv12.as_ptr(), dst_ptr, nv12.len());
-                buffer.Unlock()?;
-                buffer.SetCurrentLength(nv12.len() as u32)?;
+                buffer.SetCurrentLength(nv12_len as u32)?;
                 sample.AddBuffer(&buffer)?;
             }
         }
@@ -856,9 +916,12 @@ impl MfVideoEncoder {
                 // SAFETY: Blocking wait for next async MFT event (`METransformNeedInput` / `HaveOutput`).
                 let event = unsafe { eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
                     .map_err(|e| {
-                        ClipError::Encoder(format!("IMFMediaEventGenerator::GetEvent failed: {e}"))
+                        ClipError::Encoder(format!(
+                            "IMFMediaEventGenerator::GetEvent failed: {}",
+                            format_windows_error_en(&e)
+                        ))
                     })?;
-                inspect_async_event(&event)?
+                inspect_async_event(&event, self.output_width, self.output_height, rt.is_async)?
             };
 
             if event_type == METransformNeedInput.0 as u32 {
@@ -881,8 +944,12 @@ impl MfVideoEncoder {
             let rt = self.runtime.as_mut().expect("runtime initialized");
             rt.pending_need_input = rt.pending_need_input.saturating_sub(1);
             // SAFETY: MFT granted an input credit via `METransformNeedInput`.
-            unsafe { rt.transform.ProcessInput(rt.input_stream_id, sample, 0) }
-                .map_err(|e| ClipError::Encoder(format!("async MFT ProcessInput failed: {e}")))?;
+            unsafe { rt.transform.ProcessInput(rt.input_stream_id, sample, 0) }.map_err(|e| {
+                ClipError::Encoder(format!(
+                    "async MFT ProcessInput failed: {}",
+                    format_windows_error_en(&e)
+                ))
+            })?;
         }
         self.pending_pts.push_back(timestamp_us);
 
@@ -899,7 +966,8 @@ impl MfVideoEncoder {
             };
             match maybe_event {
                 Ok(event) => {
-                    let event_type = inspect_async_event(&event)?;
+                    let event_type =
+                        inspect_async_event(&event, self.output_width, self.output_height, true)?;
                     if event_type == METransformHaveOutput.0 as u32 {
                         if let Some(pkt) = self.pull_one_output()? {
                             if !pkt.data.is_empty() {
@@ -915,7 +983,8 @@ impl MfVideoEncoder {
                 Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                 Err(err) => {
                     return Err(ClipError::Encoder(format!(
-                        "async MFT non-blocking GetEvent failed: {err}"
+                        "async MFT non-blocking GetEvent failed: {}",
+                        format_windows_error_en(&err)
                     )));
                 }
             }
@@ -1280,10 +1349,11 @@ impl VideoEncoder for MfVideoEncoder {
                     let ev = unsafe { eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
                         .map_err(|e| {
                             ClipError::Encoder(format!(
-                                "IMFMediaEventGenerator::GetEvent failed during flush: {e}"
+                                "IMFMediaEventGenerator::GetEvent failed during flush: {}",
+                                format_windows_error_en(&e)
                             ))
                         })?;
-                    inspect_async_event(&ev)?
+                    inspect_async_event(&ev, self.output_width, self.output_height, rt.is_async)?
                 };
                 if event_type == METransformHaveOutput.0 as u32 {
                     if let Some(pkt) = self.pull_one_output()? {
