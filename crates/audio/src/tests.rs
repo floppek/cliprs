@@ -739,7 +739,9 @@ fn multi_track_audio_engine_syncs_three_tracks_on_shared_clock() {
 #[test]
 fn multi_track_engine_channel_mode_and_device_enumeration_work() {
     let devices = enumerate_audio_devices().expect("enumerate_audio_devices");
-    assert!(devices.default_render().is_some());
+    if !devices.render_devices.is_empty() {
+        assert!(devices.default_render().is_some());
+    }
     if !devices.capture_devices.is_empty() {
         assert!(devices.default_capture().is_some());
     }

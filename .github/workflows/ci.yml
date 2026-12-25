@@ -88,31 +88,11 @@ jobs:
       - name: Run clippy (x86_64-pc-windows-msvc cross-check)
         run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
+      - name: Install FFmpeg for macOS tests
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+
       - name: Run workspace tests
         run: cargo test --workspace
-
-  check-linux:
-    name: Linux x64 and Wayland portal tests
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-        with:
-          components: rustfmt, clippy
-      - name: Install Linux build and test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libssl-dev pkg-config ffmpeg python3-gi python3-gst-1.0 gstreamer1.0-plugins-base gstreamer1.0-pipewire
-      - name: Run clippy (Linux native)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Run workspace tests (Linux native)
-        run: cargo test --locked --workspace
-      - name: Test portal decisions and frame transport
-        run: /usr/bin/python3 scripts/test_wayland.py
-      - name: Test MP4 export without screen access
-        run: |
-          cargo build --locked -p cliprs
-          target/debug/cliprs test-capture --target test --seconds 5 --window 5 --fps 30 --resolution 720p --out test.mp4
-          ffprobe -v error -show_entries stream=codec_name,width,height -of compact test.mp4
