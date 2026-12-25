@@ -62,7 +62,8 @@ pub struct TimedPreviewFrame {
 /// [`ContinuousVideoDecoder::next_frame`] without per-frame startup or seek overhead.
 #[cfg(target_os = "windows")]
 enum VideoDecoderInner {
-    WindowsMf(windows_impl::WindowsVideoDecoder),
+    WindowsMf(windows_impl::WindowsVideoDecoder, Option<TimedPreviewFrame>),
+    Hevc(Box<crate::hevc::HevcPreview>, Option<TimedPreviewFrame>),
     Ffmpeg(ffmpeg_impl::FfmpegVideoDecoder),
 }
 
@@ -123,18 +124,79 @@ impl ContinuousVideoDecoder {
                     inner: VideoDecoderInner::Ffmpeg(inner),
                 })
             } else {
-                match windows_impl::WindowsVideoDecoder::open(
+                let native = windows_impl::WindowsVideoDecoder::open(
                     path,
                     start_secs,
                     max_width,
                     effective_fps,
-                ) {
+                );
+                if probe.video_codec == cliprs_common::VideoCodec::Hevc {
+                    // Some Windows installations only report a missing transform on ReadSample.
+                    let native = native.and_then(|mut decoder| {
+                        let first = decoder.next_frame()?;
+                        Ok(VideoDecoderInner::WindowsMf(decoder, first))
+                    });
+                    let inner = match native {
+                        Ok(decoder) => decoder,
+                        Err(mf_err) => {
+                            let builtin = crate::hevc::HevcPreview::open(
+                                path,
+                                start_secs,
+                                max_width,
+                                effective_fps,
+                            )
+                            .and_then(|mut hevc| {
+                                let first = hevc.next_frame()?;
+                                Ok(VideoDecoderInner::Hevc(Box::new(hevc), first))
+                            });
+                            match builtin {
+                                Ok(decoder) => {
+                                    tracing::info!(error = %mf_err, "Using built-in HEVC playback");
+                                    decoder
+                                }
+                                Err(hevc_err) => {
+                                    let (out_width, out_height) = compute_preview_dimensions(
+                                        probe.width,
+                                        probe.height,
+                                        max_width,
+                                    )?;
+                                    match ffmpeg_impl::FfmpegVideoDecoder::open(
+                                        path,
+                                        start_secs,
+                                        out_width,
+                                        out_height,
+                                        effective_fps,
+                                    ) {
+                                        Ok(inner) => {
+                                            tracing::warn!(
+                                                path = %path.display(),
+                                                mf_error = %mf_err,
+                                                hevc_error = %hevc_err,
+                                                "MF and built-in HEVC decoders failed; using FFmpeg fallback"
+                                            );
+                                            VideoDecoderInner::Ffmpeg(inner)
+                                        }
+                                        Err(ffmpeg_err) => {
+                                            return Err(crate::windows_mf::preview_failure(
+                                                Some(probe.video_codec),
+                                                ClipError::Editor(format!(
+                                                    "MF: {mf_err}; built-in HEVC: {hevc_err}"
+                                                )),
+                                                ffmpeg_err,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    return Ok(Self { inner });
+                }
+                match native {
                     Ok(inner) => Ok(Self {
-                        inner: VideoDecoderInner::WindowsMf(inner),
+                        inner: VideoDecoderInner::WindowsMf(inner, None),
                     }),
                     Err(mf_err) => {
-                        // Fall back to FFmpeg when Windows lacks a system codec decoder
-                        // (e.g. missing HEVC/AV1 Video Extension, HRESULT 0xC00D5212).
                         let (out_width, out_height) =
                             compute_preview_dimensions(probe.width, probe.height, max_width)?;
                         match ffmpeg_impl::FfmpegVideoDecoder::open(
@@ -154,9 +216,11 @@ impl ContinuousVideoDecoder {
                                     inner: VideoDecoderInner::Ffmpeg(inner),
                                 })
                             }
-                            Err(_) => Err(ClipError::Editor(format!(
-                                "{mf_err} (tip: install the Windows codec extension or FFmpeg to decode this video)"
-                            ))),
+                            Err(ffmpeg_err) => Err(crate::windows_mf::preview_failure(
+                                Some(probe.video_codec),
+                                mf_err,
+                                ffmpeg_err,
+                            )),
                         }
                     }
                 }
@@ -182,7 +246,14 @@ impl ContinuousVideoDecoder {
     pub fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
         #[cfg(target_os = "windows")]
         match &mut self.inner {
-            VideoDecoderInner::WindowsMf(d) => d.next_frame(),
+            VideoDecoderInner::WindowsMf(d, first) => match first.take() {
+                Some(frame) => Ok(Some(frame)),
+                None => d.next_frame(),
+            },
+            VideoDecoderInner::Hevc(d, first) => match first.take() {
+                Some(frame) => Ok(Some(frame)),
+                None => d.next_frame(),
+            },
             VideoDecoderInner::Ffmpeg(d) => d.next_frame(),
         }
         #[cfg(not(target_os = "windows"))]
@@ -193,7 +264,8 @@ impl ContinuousVideoDecoder {
     pub fn dimensions(&self) -> (u32, u32) {
         #[cfg(target_os = "windows")]
         match &self.inner {
-            VideoDecoderInner::WindowsMf(d) => d.dimensions(),
+            VideoDecoderInner::WindowsMf(d, _) => d.dimensions(),
+            VideoDecoderInner::Hevc(d, _) => d.dimensions,
             VideoDecoderInner::Ffmpeg(d) => d.dimensions(),
         }
         #[cfg(not(target_os = "windows"))]
@@ -204,7 +276,8 @@ impl ContinuousVideoDecoder {
     pub fn effective_fps(&self) -> f64 {
         #[cfg(target_os = "windows")]
         match &self.inner {
-            VideoDecoderInner::WindowsMf(d) => d.effective_fps(),
+            VideoDecoderInner::WindowsMf(d, _) => d.effective_fps(),
+            VideoDecoderInner::Hevc(d, _) => d.fps,
             VideoDecoderInner::Ffmpeg(d) => d.effective_fps(),
         }
         #[cfg(not(target_os = "windows"))]
@@ -215,7 +288,8 @@ impl ContinuousVideoDecoder {
     pub fn start_secs(&self) -> f64 {
         #[cfg(target_os = "windows")]
         match &self.inner {
-            VideoDecoderInner::WindowsMf(d) => d.start_secs(),
+            VideoDecoderInner::WindowsMf(d, _) => d.start_secs(),
+            VideoDecoderInner::Hevc(d, _) => d.start_secs,
             VideoDecoderInner::Ffmpeg(d) => d.start_secs(),
         }
         #[cfg(not(target_os = "windows"))]

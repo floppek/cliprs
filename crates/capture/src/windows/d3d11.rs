@@ -105,19 +105,17 @@ impl GpuTexturePool {
     }
 }
 
-/// Multithread-protected Direct3D 11 hardware device paired with its WinRT
-/// [`IDirect3DDevice`] interop wrapper for Windows Graphics Capture.
+/// Multithread-protected Direct3D 11 device. Only the WGC worker needs WinRT.
 pub struct D3D11CaptureDevice {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    winrt_device: IDirect3DDevice,
     texture_pool: Mutex<GpuTexturePool>,
     warned_unexpected_format: AtomicBool,
 }
 
 // SAFETY: `ID3D11Device` is thread-safe for concurrent resource creation, COM refcounting
 // is atomic, `ID3D11Multithread::SetMultithreadProtected(true)` synchronizes immediate
-// context operations across threads, and WinRT `IDirect3DDevice` is free-threaded.
+// context operations across threads.
 unsafe impl Send for D3D11CaptureDevice {}
 unsafe impl Sync for D3D11CaptureDevice {}
 
@@ -134,7 +132,7 @@ impl D3D11CaptureDevice {
     }
 
     /// Wrap an existing shared [`D3D11DeviceHandle`], ensuring multithread protection
-    /// is enabled and creating its WinRT [`IDirect3DDevice`] interop wrapper.
+    /// is enabled.
     pub fn from_handle(handle: D3D11DeviceHandle) -> Result<Self> {
         let device = handle.into_inner();
         let context = unsafe { device.GetImmediateContext()? };
@@ -144,14 +142,9 @@ impl D3D11CaptureDevice {
     fn from_parts(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
         enable_multithread_protection(&device, &context)?;
 
-        let dxgi_device: IDXGIDevice = device.cast()?;
-        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
-        let winrt_device: IDirect3DDevice = inspectable.cast()?;
-
         Ok(Self {
             device,
             context,
-            winrt_device,
             texture_pool: Mutex::new(GpuTexturePool::new()),
             warned_unexpected_format: AtomicBool::new(false),
         })
@@ -168,8 +161,10 @@ impl D3D11CaptureDevice {
     }
 
     /// WinRT `IDirect3DDevice` wrapper passed to `Direct3D11CaptureFramePool`.
-    pub fn winrt_device(&self) -> &IDirect3DDevice {
-        &self.winrt_device
+    pub fn winrt_device(&self) -> Result<IDirect3DDevice> {
+        let dxgi_device: IDXGIDevice = self.device.cast()?;
+        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
+        Ok(inspectable.cast()?)
     }
 
     /// Clone a thread-safe [`D3D11DeviceHandle`] to share this exact GPU device with
@@ -185,6 +180,14 @@ impl D3D11CaptureDevice {
     pub fn copy_surface_to_gpu_texture(
         &self,
         src: &ID3D11Texture2D,
+    ) -> Result<(ID3D11Texture2D, u32, u32)> {
+        self.copy_region(src, None)
+    }
+
+    pub(super) fn copy_region(
+        &self,
+        src: &ID3D11Texture2D,
+        region: Option<windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
     ) -> Result<(ID3D11Texture2D, u32, u32)> {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
@@ -215,6 +218,17 @@ impl D3D11CaptureDevice {
             );
         }
 
+        if let Some(b) = region {
+            if b.right > src_desc.Width
+                || b.bottom > src_desc.Height
+                || b.left >= b.right
+                || b.top >= b.bottom
+            {
+                return Err(ClipError::Capture("window outside desktop texture".into()));
+            }
+            src_desc.Width = b.right - b.left;
+            src_desc.Height = b.bottom - b.top;
+        }
         let dst = self.texture_pool.lock().acquire(
             &self.device,
             src_desc.Width,
@@ -224,7 +238,12 @@ impl D3D11CaptureDevice {
 
         // GPU-to-GPU copy on the multithread-protected immediate context.
         unsafe {
-            self.context.CopyResource(&dst, src);
+            if let Some(b) = region {
+                self.context
+                    .CopySubresourceRegion(&dst, 0, 0, 0, 0, src, 0, Some(&b));
+            } else {
+                self.context.CopyResource(&dst, src);
+            }
         }
 
         Ok((dst, src_desc.Width, src_desc.Height))

@@ -1,8 +1,13 @@
 //! Windows-native screen and game capture backend powered by Direct3D 11 and
 //! Windows Graphics Capture (WGC).
 
+mod backend;
 pub mod d3d11;
 pub mod detector;
+mod dxgi;
+mod isolated;
+pub(crate) use backend::WindowsCapture;
+pub use isolated::run_wgc_worker;
 pub mod wgc;
 
 pub use d3d11::D3D11CaptureDevice;

@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-blue)](https://github.com/floppek/cliprs/releases/tag/v0.3.4)
+[![Version v0.3.5](https://img.shields.io/badge/version-v0.3.5-blue)](https://github.com/floppek/cliprs/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -19,10 +19,10 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 ## Download
 
-Grab the latest build (`v0.3.4`) from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/tag/v0.3.4):
+Grab the latest published build from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/latest):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.4-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.4-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.5-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.5-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >
@@ -65,7 +65,7 @@ Grab the latest build (`v0.3.4`) from [**GitHub Releases**](https://github.com/f
 
 | Platform | Stack | Status |
 | --- | --- | --- |
-| **Windows 10 / 11** | WGC + D3D11 + Media Foundation (NVENC/AMF/QSV) + WASAPI | Tested on Windows 11 Build 26300 (zero-FFmpeg MP4, AV1 WebM + Opus) |
+| **Windows 10 / 11** | WGC with DXGI fallback + D3D11 + Media Foundation (NVENC/AMF/QSV) + WASAPI | Tested on Windows 11 Build 26300 (zero-FFmpeg MP4, AV1 WebM + Opus) |
 | **macOS 13+** | ScreenCaptureKit + VideoToolbox + CoreAudio | Tests pass on Apple Silicon (`v0.3.1`); ad-hoc `.dmg` built (`org.cliprs.app`) |
 
 ---
@@ -88,7 +88,8 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 
 - **AV1 on hybrid GPUs (Windows):** GPUs without native AV1 encoding (e.g., RTX 3070 + Intel UHD 770) fall back to cross-GPU staging (~26–35 fps at 1080p). Use **H.264** or **HEVC** on those systems for zero-copy 60 fps.
 - **WebM support:** Library, thumbnails, playback, trim, and Discord compression all support `.webm` (trim/compress use `ffmpeg` on Windows).
-- **FFmpeg:** Only needed for AV1/Opus/WebM on Windows; H.264/HEVC MP4 workflows are completely zero-FFmpeg on Windows. Required on macOS.
+- **Windows MP4:** Record and preview H.264 and HEVC clips with the single EXE. If Windows lacks the HEVC decoder, cliprs uses its built-in software decoder for thumbnails, seeking and playback of 4:2:0 clips up to 4K. This can increase CPU usage during playback.
+- **FFmpeg:** Still required for AV1/Opus/WebM workflows on Windows and on macOS.
 
 ---
 
@@ -103,7 +104,7 @@ cargo test --workspace
 cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
-./scripts/bundle-macos.sh --dmg --tag v0.3.4
+./scripts/bundle-macos.sh --dmg --tag v0.3.5
 ```
 
 </details>

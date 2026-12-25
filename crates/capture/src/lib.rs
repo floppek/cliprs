@@ -2,8 +2,8 @@
 //!
 //! - **Windows (`#[cfg(target_os = "windows")]`)**: Hardware Direct3D 11 device creation
 //!   (`D3D11CaptureDevice`), Win32 fullscreen/borderless game window auto-detection
-//!   (`detect_active_game`, `enumerate_windows`, `enumerate_monitors`), and zero-copy
-//!   Windows Graphics Capture (`WgcCaptureBackend`) producing GPU-resident
+//!   (`detect_active_game`, `enumerate_windows`, `enumerate_monitors`), and isolated
+//!   Windows Graphics Capture with DXGI Desktop Duplication fallback producing GPU-resident
 //!   `ID3D11Texture2D` frames without CPU readback.
 //! - **macOS (`#[cfg(target_os = "macos")]`)**: Native ScreenCaptureKit (`SCStream`) live
 //!   display capture (`MacOsSckCaptureBackend`) with instant permission preflight and GPU
@@ -200,7 +200,7 @@ impl CaptureBackend for ActiveCaptureContext {
 
 /// Construct an [`ActiveCaptureContext`] tailored to `config` and the current OS.
 ///
-/// - On Windows: selects [`WgcCaptureBackend`] (exposing its shared [`D3D11DeviceHandle`])
+/// - On Windows: isolates WGC in a child process with DXGI Desktop Duplication fallback
 ///   unless `config.target` is [`CaptureTarget::TestPattern`], which selects
 ///   [`SyntheticCaptureBackend`].
 /// - On macOS: selects [`MacOsScreenCaptureBackend`] for `PrimaryMonitor`, `AutoGame`, and
@@ -220,10 +220,10 @@ pub fn create_capture_context(config: &CaptureConfig) -> Result<ActiveCaptureCon
             ));
         }
 
-        let wgc = WgcCaptureBackend::new()?;
-        let device = wgc.d3d11_device();
+        let gpu = D3D11CaptureDevice::new()?;
+        let device = Some(gpu.handle());
         Ok(ActiveCaptureContext::with_d3d11_device(
-            Box::new(wgc),
+            Box::new(windows::WindowsCapture::new(gpu)),
             device,
         ))
     }

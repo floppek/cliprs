@@ -587,18 +587,6 @@ fn start_audio(
     }
 }
 
-/// Return `true` only when `Games only` locked onto a specific `WindowHwnd` whose target window
-/// is still alive, so restricted/anti-cheat windows fall back to primary monitor capture while
-/// closed/stale game handles never trigger desktop recording.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn should_fallback_to_primary_monitor(
-    games_only: bool,
-    target: &CaptureTarget,
-    window_alive: bool,
-) -> bool {
-    games_only && matches!(target, CaptureTarget::WindowHwnd(_)) && window_alive
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_pipeline_worker(
     config: AppConfig,
@@ -637,43 +625,9 @@ fn run_pipeline_worker(
     };
 
     if let Err(err) = capture_ctx.start(&config.capture) {
-        // When `Games only` locked onto a specific `WindowHwnd` on Windows and a restricted/
-        // anti-cheat window rejected `CreateForWindow`, fall back cleanly to the primary monitor
-        // ONLY if the target game window is still alive (never record the desktop after exit).
-        if let CaptureTarget::WindowHwnd(hwnd) = config.capture.target {
-            let alive = cliprs_capture::is_game_process_alive(0, hwnd);
-            if should_fallback_to_primary_monitor(
-                config.games_only(),
-                &config.capture.target,
-                alive,
-            ) {
-                tracing::warn!(
-                    hwnd,
-                    error = %err,
-                    "CreateForWindow failed on live game window; falling back to primary monitor"
-                );
-                let mut fallback_capture = config.capture.clone();
-                fallback_capture.target = CaptureTarget::PrimaryMonitor;
-                if let Err(fb_err) = capture_ctx.start(&fallback_capture) {
-                    let _ = init_tx.send(Err(fb_err));
-                    return;
-                }
-            } else if config.games_only() {
-                tracing::info!(
-                    hwnd,
-                    error = %err,
-                    "target game window closed before capture started; skipping monitor fallback"
-                );
-                let _ = init_tx.send(Err(err));
-                return;
-            } else {
-                let _ = init_tx.send(Err(err));
-                return;
-            }
-        } else {
-            let _ = init_tx.send(Err(err));
-            return;
-        }
+        // WindowsCapture already tried DXGI. Never expand a window to the entire desktop.
+        let _ = init_tx.send(Err(err));
+        return;
     }
 
     {
@@ -772,6 +726,9 @@ fn run_pipeline_worker(
         let target_name = capture_ctx.current_target_name();
         {
             let mut m = metrics.lock();
+            if m.capture_backend != capture_ctx.name() {
+                m.capture_backend = capture_ctx.name().to_owned();
+            }
             m.captured_frames = m.captured_frames.saturating_add(1);
             if target_name.is_some() {
                 m.capture_target_name = target_name;
@@ -1166,34 +1123,5 @@ mod tests {
             "expected saved filename to contain 'Roblox', got {filename}"
         );
         assert_eq!(report.metadata.game_tag.as_deref(), Some("Roblox"));
-    }
-
-    #[test]
-    fn stale_window_hwnd_never_falls_back_to_primary_monitor() {
-        assert!(should_fallback_to_primary_monitor(
-            true,
-            &CaptureTarget::WindowHwnd(0x1234),
-            true
-        ));
-        assert!(!should_fallback_to_primary_monitor(
-            true,
-            &CaptureTarget::WindowHwnd(0),
-            false
-        ));
-        assert!(!should_fallback_to_primary_monitor(
-            true,
-            &CaptureTarget::WindowHwnd(0x1234),
-            false
-        ));
-        assert!(!should_fallback_to_primary_monitor(
-            false,
-            &CaptureTarget::WindowHwnd(0x1234),
-            true
-        ));
-        assert!(!should_fallback_to_primary_monitor(
-            true,
-            &CaptureTarget::PrimaryMonitor,
-            true
-        ));
     }
 }

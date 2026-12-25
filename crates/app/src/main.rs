@@ -14,6 +14,18 @@ use cliprs::single_instance::{
 };
 
 fn main() -> ExitCode {
+    // The private worker uses inherited pipes exclusively, before logging, UI or singleton setup.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--internal-wgc-worker")) {
+        return match cliprs_capture::windows::run_wgc_worker() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let msg = err.to_string().replace(['\r', '\n'], " ");
+                println!("ERROR {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     force_english_ui_language();
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
     let is_cli = should_attach_parent_console(&raw_args);

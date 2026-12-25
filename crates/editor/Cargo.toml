@@ -18,6 +18,7 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+rusty_h265 = "1.0.0"
 windows.workspace = true
 windows-core.workspace = true
 

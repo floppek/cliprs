@@ -18,6 +18,7 @@ tracing.workspace = true
 x11rb = "0.13"
 
 [target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 

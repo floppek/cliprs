@@ -12,6 +12,18 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+/// Keep both decoder errors in the log and show a short, actionable message in the player.
+pub(crate) fn preview_failure(
+    codec: Option<cliprs_common::VideoCodec>,
+    mf: ClipError,
+    ffmpeg: ClipError,
+) -> ClipError {
+    tracing::warn!(?codec, windows = %mf, ffmpeg = %ffmpeg, "Both preview decoders failed");
+    let name = codec.map_or("video", |codec| codec.display_label());
+    let message = format!("Could not decode this {name} clip. See cliprs.log for details.");
+    ClipError::Editor(message)
+}
+
 /// Process-lifetime Media Foundation initialization state.
 ///
 /// Keeping Media Foundation initialized avoids cycling `RTWorkQ.dll` teardown across

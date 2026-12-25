@@ -15,6 +15,9 @@ pub mod trim;
 pub mod webm_probe;
 
 #[cfg(target_os = "windows")]
+mod hevc;
+
+#[cfg(target_os = "windows")]
 mod windows_mf;
 
 #[cfg(test)]

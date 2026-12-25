@@ -2,6 +2,24 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.5] - 2026-12-25
+
+### New
+- **Built-in HEVC playback on Windows** — thumbnails, seeking, and playback for H.265/HEVC clips now work out of the box, without needing the Windows HEVC extension or FFmpeg.
+- **Safer Windows capture with automatic fallback** — screen/window capture now runs isolated so a capture crash won't close the app. If it crashes or fails, cliprs automatically switches to a backup capture mode (and you can force it with `CLIPRS_FORCE_DXGI=1`).
+
+### Fixed
+- **Smarter capture fallback** — a problem with a single game window or slow loading screen only uses backup capture for that session instead of turning off normal capture for all other games.
+- **Better HEVC fallback** — if a clip isn't supported by the built-in HEVC decoder (e.g. 10-bit or over 4K), cliprs still falls back to FFmpeg when available.
+- **Multi-monitor & fullscreen reliability** — backup capture now follows the game window across displays on the same GPU, reconnects after display mode changes, and keeps timestamps moving smoothly during a switch.
+- **No accidental desktop recording** — if window capture fails, cliprs no longer falls back to recording your whole screen.
+- **Cleaner editor errors** — long playback error messages now wrap cleanly instead of clipping off screen.
+- **No hidden console flash** — capture helper starts cleanly without spawning a console window.
+
+### Notes
+- When backup capture is active for a game window, recording pauses on Alt+Tab and overlays on top of the game may appear in clips.
+- Built-in software HEVC playback uses more CPU on high-resolution clips.
+
 ## [0.3.4] - 2026-12-24
 
 ### New

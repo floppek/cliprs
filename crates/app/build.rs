@@ -8,7 +8,7 @@
 
 const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="0.3.4.0" processorArchitecture="*" name="org.cliprs.cliprs" type="win32"/>
+  <assemblyIdentity version="@VERSION@" processorArchitecture="*" name="org.cliprs.cliprs" type="win32"/>
   <description>Lightweight native game clipper</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -72,6 +72,12 @@ fn compile_macos_overlay() {
 
 fn embed_windows_resources() {
     let version = env!("CARGO_PKG_VERSION");
+    let assembly_version = format!(
+        "{}.{}.{}.0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/icon/cliprs.ico")
         .set("ProductName", "cliprs")
@@ -80,7 +86,7 @@ fn embed_windows_resources() {
         .set("InternalName", "cliprs")
         .set("FileVersion", version)
         .set("ProductVersion", version)
-        .set_manifest(WINDOWS_MANIFEST);
+        .set_manifest(&WINDOWS_MANIFEST.replace("@VERSION@", &assembly_version));
 
     res.compile()
         .expect("failed to compile Windows resources (cliprs.ico, VersionInfo, DPI manifest)");

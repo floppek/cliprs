@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use chrono::Local;
-use cliprs_common::{AudioTrackInfo, AudioTrackKind, Result, VideoCodec};
+use cliprs_common::{AudioTrackInfo, AudioTrackKind, ClipError, Result, VideoCodec};
 use cliprs_editor::{
     calculate_compression_plan, compress_for_target, decode_clip_audio_tracks,
     extract_preview_frame_rgba, trim_clip, CompressOptions, CompressReport, CompressionPlan,
@@ -943,7 +943,10 @@ impl ClipEditor {
                     self.upload_preview_image(decoded.timestamp_secs, img, ctx);
                 }
                 Err(err) => {
-                    self.preview_error = Some(err.to_string());
+                    self.preview_error = Some(match err {
+                        ClipError::Editor(message) => message,
+                        other => other.to_string(),
+                    });
                 }
             }
         }
@@ -1594,11 +1597,15 @@ impl ClipEditor {
                 font_medium(13.0),
                 TEXT_PRIMARY,
             );
-            painter.text(
-                Pos2::new(center.x, center.y + 30.0),
-                Align2::CENTER_CENTER,
-                err,
+            let details = painter.layout(
+                err.clone(),
                 font_regular(11.5),
+                TEXT_MUTED,
+                (stage_rect.width() - 32.0).clamp(1.0, 480.0),
+            );
+            painter.galley(
+                Pos2::new(center.x - details.size().x * 0.5, center.y + 24.0),
+                details,
                 TEXT_MUTED,
             );
         } else {

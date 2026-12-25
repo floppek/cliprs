@@ -98,7 +98,8 @@ pub fn extract_preview_frame_rgba(
 
     // Clamp seek timestamp slightly before EOF using our fast pure-Rust prober so seeking
     // at or past the end of a clip lands cleanly on a valid frame.
-    let seek_secs = match probe_clip(video_path) {
+    let probe = probe_clip(video_path);
+    let seek_secs = match &probe {
         Ok(probe) if probe.duration_secs > 0.0 => {
             let max_seek = (probe.duration_secs - 0.05).max(0.0);
             timestamp_secs.min(max_seek)
@@ -113,6 +114,54 @@ pub fn extract_preview_frame_rgba(
         } else {
             match extract_preview_windows_mf(video_path, seek_secs, max_width) {
                 Ok(frame) => Ok(frame),
+                Err(mf_err)
+                    if probe
+                        .as_ref()
+                        .is_ok_and(|p| p.video_codec == cliprs_common::VideoCodec::Hevc) =>
+                {
+                    let builtin = (|| -> Result<PreviewFrame> {
+                        let first =
+                            crate::hevc::HevcPreview::open(video_path, seek_secs, max_width, 30.0)?
+                                .next_frame()?;
+                        let chosen = match first {
+                            Some(frame) => Some(frame),
+                            None if seek_secs > 0.0 => {
+                                crate::hevc::HevcPreview::open(video_path, 0.0, max_width, 30.0)?
+                                    .next_frame()?
+                            }
+                            None => None,
+                        };
+                        chosen.map(|f| f.frame).ok_or_else(|| {
+                            ClipError::Editor("No HEVC frame at this position".into())
+                        })
+                    })();
+                    match builtin {
+                        Ok(frame) => {
+                            tracing::debug!(error = %mf_err, "Using built-in HEVC preview");
+                            Ok(frame)
+                        }
+                        Err(hevc_err) => {
+                            match extract_preview_ffmpeg(video_path, seek_secs, max_width) {
+                                Ok(frame) => {
+                                    tracing::warn!(
+                                        path = %video_path.display(),
+                                        mf_error = %mf_err,
+                                        hevc_error = %hevc_err,
+                                        "MF and built-in HEVC thumbnail decode failed; using FFmpeg fallback"
+                                    );
+                                    Ok(frame)
+                                }
+                                Err(ffmpeg_err) => Err(crate::windows_mf::preview_failure(
+                                    Some(cliprs_common::VideoCodec::Hevc),
+                                    ClipError::Editor(format!(
+                                        "MF: {mf_err}; built-in HEVC: {hevc_err}"
+                                    )),
+                                    ffmpeg_err,
+                                )),
+                            }
+                        }
+                    }
+                }
                 Err(mf_err) => match extract_preview_ffmpeg(video_path, seek_secs, max_width) {
                     Ok(frame) => {
                         tracing::warn!(
@@ -122,7 +171,11 @@ pub fn extract_preview_frame_rgba(
                         );
                         Ok(frame)
                     }
-                    Err(_) => Err(mf_err),
+                    Err(ffmpeg_err) => Err(crate::windows_mf::preview_failure(
+                        probe.ok().map(|p| p.video_codec),
+                        mf_err,
+                        ffmpeg_err,
+                    )),
                 },
             }
         }
