@@ -215,7 +215,7 @@ pub fn paint_image_outline(painter: &Painter, rect: Rect, corner_radius: CornerR
     );
 }
 
-/// Centered dimmed-backdrop confirmation modal for permanently deleting a clip from disk.
+/// Centered dimmed-backdrop confirmation modal for recycling a clip from disk.
 ///
 /// Returns:
 /// - `Some(true)` if the user clicked **"Delete clip"**
@@ -295,9 +295,13 @@ pub fn confirm_delete_modal(ctx: &Context, filename: &str) -> Option<bool> {
                     );
                     ui.add_space(SPACE_1);
                     ui.label(
-                        RichText::new("This permanently removes the file from disk.")
-                            .font(font_regular(12.5))
-                            .color(TEXT_SECONDARY),
+                        RichText::new(if cfg!(windows) {
+                            "Move to the Recycle Bin after 8 seconds."
+                        } else {
+                            "Move to Trash after 8 seconds."
+                        })
+                        .font(font_regular(12.5))
+                        .color(TEXT_SECONDARY),
                     );
 
                     ui.add_space(SPACE_5);

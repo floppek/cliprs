@@ -255,6 +255,10 @@ impl SettingsView {
 
     /// Synchronize only the hotkeys section (e.g. after instant live apply or OS rollback) without
     /// discarding unrelated draft edits.
+    pub fn sync_favorites(&mut self, config: &AppConfig) {
+        self.draft.favorites.clone_from(&config.favorites);
+    }
+
     pub fn sync_hotkeys(&mut self, hotkeys: &HotkeyConfig) {
         self.draft.hotkeys = hotkeys.clone();
     }
@@ -816,7 +820,7 @@ impl SettingsView {
                 components::settings_row(
                     ui,
                     "Replay duration",
-                    Some("Seconds kept in RAM with 0 B/s disk writes (5–300 s)"),
+                    Some("Default save length (5–300 s)"),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
                         let _ = components::segmented_control(
@@ -835,6 +839,20 @@ impl SettingsView {
                 );
                 components::settings_divider(ui);
 
+                components::settings_row(
+                    ui,
+                    "Quick saves",
+                    Some("Bind A and B in Hotkeys. Longest active duration shares the RAM cap."),
+                    |ui| {
+                        for (label, secs) in
+                            ["A", "B"].into_iter().zip(&mut self.draft.quick_save_secs)
+                        {
+                            ui.label(label);
+                            ui.add(egui::DragValue::new(secs).range(5..=300).suffix("s"));
+                        }
+                    },
+                );
+                components::settings_divider(ui);
                 // 2. Memory cap
                 components::settings_row(ui, "Memory cap", Some(&memory_desc), |ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_2;
@@ -1230,6 +1248,8 @@ impl SettingsView {
             self.draft.hotkeys.toggle_recording.as_str(),
             self.draft.hotkeys.toggle_mic_mute.as_str(),
             self.draft.hotkeys.open_library.as_str(),
+            self.draft.hotkeys.quick_save[0].as_str(),
+            self.draft.hotkeys.quick_save[1].as_str(),
         ]);
 
         let reset_label = format!("Use {DEFAULT_SAVE_CLIP_HOTKEY} default");
@@ -1246,7 +1266,7 @@ impl SettingsView {
                     ui,
                     "settings_hotkey_save_clip",
                     "Save clip",
-                    "Snapshot replay buffer to MP4 (required)",
+                    "Save the default replay duration (required)",
                     &mut self.draft.hotkeys.save_clip,
                     true,
                     duplicates[0],
@@ -1293,6 +1313,21 @@ impl SettingsView {
                     hotkey_changed = true;
                 }
 
+                for (i, label) in ["Quick save A", "Quick save B"].into_iter().enumerate() {
+                    components::settings_divider(ui);
+                    hotkey_changed |= render_hotkey_settings_row(
+                        ui,
+                        label,
+                        label,
+                        &format!(
+                            "Last {}s · set duration in Capture",
+                            self.draft.quick_save_secs[i]
+                        ),
+                        &mut self.draft.hotkeys.quick_save[i],
+                        false,
+                        duplicates[4 + i],
+                    );
+                }
                 ui.add_space(SPACE_1);
                 ui.label(
                     RichText::new(
@@ -2315,7 +2350,7 @@ fn render_hotkey_settings_row(
     components::settings_row(ui, title, Some(description), |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_2;
 
-        // Trailing fixed-width status slot keeps all 4 hotkey controls vertically aligned.
+        // Trailing fixed-width status slot keeps all hotkey controls vertically aligned.
         let (slot_rect, slot_resp) =
             ui.allocate_exact_size(Vec2::new(HOTKEY_STATUS_SLOT_WIDTH, 24.0), Sense::hover());
         match &status {
@@ -2699,9 +2734,9 @@ fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-fn detect_duplicate_hotkeys(specs: &[&str; 4]) -> [bool; 4] {
+fn detect_duplicate_hotkeys(specs: &[&str; 6]) -> [bool; 6] {
     let mut seen = HashSet::new();
-    let mut duplicates = [false; 4];
+    let mut duplicates = [false; 6];
     for (idx, spec) in specs.iter().enumerate() {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -2847,7 +2882,7 @@ pub fn validate_hotkey_field(spec: &str, required: bool) -> HotkeyValidation {
     }
 }
 
-/// Validate all 4 hotkey bindings (required `save_clip`, syntax via `parse_hotkey`, and uniqueness).
+/// Validate all hotkey bindings (required `save_clip`, syntax via `parse_hotkey`, and uniqueness).
 pub fn validate_hotkeys_only(hotkeys: &HotkeyConfig) -> std::result::Result<(), String> {
     let mut seen_ids = HashSet::new();
     let bindings = [
@@ -2855,6 +2890,8 @@ pub fn validate_hotkeys_only(hotkeys: &HotkeyConfig) -> std::result::Result<(), 
         ("Toggle Recording", hotkeys.toggle_recording.as_str(), false),
         ("Toggle Mic Mute", hotkeys.toggle_mic_mute.as_str(), false),
         ("Open Library", hotkeys.open_library.as_str(), false),
+        ("Quick save A", hotkeys.quick_save[0].as_str(), false),
+        ("Quick save B", hotkeys.quick_save[1].as_str(), false),
     ];
 
     for (name, spec, required) in bindings {

@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cliprs_buffer::ExportReport;
 use cliprs_common::{AppConfig, AudioTrackKind, CaptureTarget, Result};
-use crossbeam_channel::Receiver;
 
 use crate::autodetect::{
     GameAutoDetector, DEFAULT_AUTODETECT_INTERVAL, DEFAULT_STOP_HYSTERESIS_POLLS,
@@ -16,7 +14,7 @@ use crate::chime::play_save_chime;
 use crate::hotkey::{HotkeyAction, HotkeyManager, DEFAULT_SAVE_CLIP_HOTKEY};
 use crate::nestrip::{credentials_path_for_config, NestripClient, NestripCredentials};
 use crate::overlay::{show_desktop_overlay, OverlayNotification};
-use crate::pipeline::RecordingPipeline;
+use crate::pipeline::{PendingSave, RecordingPipeline};
 use crate::platform::{copy_file_to_clipboard, copy_text_to_clipboard, open_folder_selecting};
 use crate::tray::{pump_os_events, TrayCommand, TrayDaemon, TrayStatus};
 
@@ -145,7 +143,7 @@ pub fn run_daemon(
 
     let started = Instant::now();
     let mut last_tray_refresh = Instant::now();
-    let mut in_flight_saves: Vec<Receiver<Result<ExportReport>>> = Vec::new();
+    let mut in_flight_saves: Vec<PendingSave> = Vec::new();
     let mut should_quit = false;
     let mut user_paused = false;
     let mut last_recovery_attempt: Option<Instant> = None;
@@ -155,7 +153,7 @@ pub fn run_daemon(
         pump_os_events();
 
         // 1. Handle completed async MP4 saves without blocking live capture.
-        in_flight_saves.retain(|rx| match rx.try_recv() {
+        in_flight_saves.retain(|save| match save.rx.try_recv() {
             Ok(Ok(report)) => {
                 tracing::info!(
                     path = %report.output_path.display(),
@@ -172,7 +170,7 @@ pub fn run_daemon(
                         report.metadata.duration_secs,
                         report.mux_stats.bytes_written,
                     )
-                    .with_badge(&save_hotkey_display);
+                    .with_badge(&save.badge);
                     show_desktop_overlay(notif, &config.overlay);
                 }
                 if config.copy_path_on_save {
@@ -258,7 +256,7 @@ pub fn run_daemon(
             while let Some(cmd) = tray_daemon.try_recv() {
                 match cmd {
                     TrayCommand::SaveClip => {
-                        trigger_save_clip(&pipeline, &mut in_flight_saves, &config);
+                        trigger_save_clip(&pipeline, &mut in_flight_saves, &config, None);
                     }
                     TrayCommand::ToggleRecording => {
                         toggle_recording(&mut pipeline, &mut user_paused, &config);
@@ -311,7 +309,15 @@ pub fn run_daemon(
                 tracing::info!(action = ?action, "global hotkey triggered");
                 match action {
                     HotkeyAction::SaveClip => {
-                        trigger_save_clip(&pipeline, &mut in_flight_saves, &config);
+                        trigger_save_clip(&pipeline, &mut in_flight_saves, &config, None);
+                    }
+                    HotkeyAction::QuickSaveA | HotkeyAction::QuickSaveB => {
+                        trigger_save_clip(
+                            &pipeline,
+                            &mut in_flight_saves,
+                            &config,
+                            Some(usize::from(action == HotkeyAction::QuickSaveB)),
+                        );
                     }
                     HotkeyAction::ToggleRecording => {
                         toggle_recording(&mut pipeline, &mut user_paused, &config);
@@ -375,7 +381,7 @@ pub fn run_daemon(
     }
 
     // Drain any in-flight clip saves before shutting down cleanly.
-    for rx in in_flight_saves {
+    for PendingSave { rx, .. } in in_flight_saves {
         if let Ok(Ok(report)) = rx.recv_timeout(Duration::from_secs(10)) {
             tracing::info!(path = %report.output_path.display(), "finished pending clip export");
         }
@@ -470,13 +476,15 @@ fn spawn_daemon_auto_upload(clip_path: &Path, config: &AppConfig, config_path: &
 
 fn trigger_save_clip(
     pipeline: &RecordingPipeline,
-    in_flight: &mut Vec<Receiver<Result<ExportReport>>>,
+    in_flight: &mut Vec<PendingSave>,
     config: &AppConfig,
+    slot: Option<usize>,
 ) {
-    match pipeline.save_clip_to_output_dir(None) {
+    let (duration, badge) = PendingSave::parameters(config, slot);
+    match pipeline.save_clip_to_output_dir(duration) {
         Ok((path, rx)) => {
             tracing::info!(path = %path.display(), "triggered async replay clip save");
-            in_flight.push(rx);
+            in_flight.push(PendingSave { rx, badge });
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not save replay clip");

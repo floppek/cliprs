@@ -77,7 +77,7 @@ impl OverlayNotification {
             .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("testpattern"));
 
         let subtitle = match clean_tag {
-            Some(tag) => format!("{tag} · {duration_str} · {size_str}"),
+            Some(tag) => format!("{duration_str} · {size_str} · {tag}"),
             None => format!("{duration_str} · {size_str}"),
         };
 
@@ -261,6 +261,12 @@ pub fn compute_overlay_origin(
 }
 
 fn format_overlay_duration(duration_secs: f64) -> String {
+    if duration_secs.is_finite()
+        && duration_secs > 0.0
+        && (duration_secs - duration_secs.round()).abs() >= 0.05
+    {
+        return format!("{duration_secs:.1}s");
+    }
     let secs = if duration_secs.is_finite() && duration_secs > 0.0 {
         duration_secs.round().max(1.0) as u64
     } else {
@@ -1743,11 +1749,11 @@ mod tests {
             OverlayNotification::clip_saved(Some("Valorant"), 30.0, 14_889_779).with_badge("F8");
         assert_eq!(saved.kind, OverlayKind::ClipSaved);
         assert_eq!(saved.title, "Clip saved");
-        assert_eq!(saved.subtitle, "Valorant · 30s · 14.2 MB");
+        assert_eq!(saved.subtitle, "30s · 14.2 MB · Valorant");
         assert_eq!(saved.badge.as_deref(), Some("F8"));
 
         let untagged = OverlayNotification::clip_saved(None, 15.2, 5_242_880);
-        assert_eq!(untagged.subtitle, "15s · 5.0 MB");
+        assert_eq!(untagged.subtitle, "15.2s · 5.0 MB");
         assert_eq!(untagged.badge.as_deref(), Some("MP4"));
 
         let started = OverlayNotification::buffer_state(true);

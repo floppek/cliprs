@@ -2,6 +2,20 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.6] - 2026-12-26
+
+### New
+- **Quick save shortcuts** — add two extra hotkeys for different replay lengths (defaults: 60s and 120s, unbound by default). Configure durations (5–300s) in Settings → Capture and bind keys in Settings → Hotkeys. Works from the tray too.
+- **Recording health panel** — click the timer or status dot in the top bar to see live FPS, capture method, encoder, codec, audio status, buffer usage, and dropped frames (when supported).
+- **Favorite clips** — mark clips as favorites from the three-dot menu and filter by them alongside search or game tags. Favorites persist across restarts and in-app renames.
+
+### Improved
+- **Safer deletion with Undo** — deleted clips now move to the Windows Recycle Bin or macOS Trash instead of being permanently erased, with 8 seconds to undo. Pending deletions finish automatically when quitting cliprs.
+- **Clearer save notifications** — clip length and file size now appear first so long game names don't cut them off, and the overlay shows the exact shortcut used.
+
+### Notes
+- All three save shortcuts share one replay buffer and your existing RAM cap. Clips may be shorter while the buffer fills up or hits that limit.
+
 ## [0.3.5] - 2026-12-25
 
 ### New

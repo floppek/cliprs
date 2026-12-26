@@ -55,6 +55,9 @@ winresource.workspace = true
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+trash = { version = "5", default-features = false, features = ["coinit_apartmentthreaded"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

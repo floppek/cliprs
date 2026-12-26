@@ -310,6 +310,30 @@ fn rolling_window_100_plus_seconds_into_15s_buffer_stays_strictly_bounded() {
 }
 
 #[test]
+fn live_retention_change_keeps_one_history_and_default_save_length() {
+    let ring = ReplayRingBuffer::new(BufferConfig {
+        duration_secs: 5,
+        max_memory_mb: 64,
+        pre_roll_margin_secs: 0,
+    });
+    for i in 0..30i64 {
+        if i == 4 {
+            ring.set_retention_secs(30);
+        }
+        let pts = i * 1_000_000;
+        ring.push_video(make_video_pkt(pts, pts, 1_000_000, true, 128, true, None));
+    }
+    assert_eq!(ring.snapshot(None).unwrap().duration_us, 5_000_000);
+    assert_eq!(ring.snapshot(Some(15)).unwrap().duration_us, 15_000_000);
+    assert_eq!(ring.snapshot(Some(30)).unwrap().duration_us, 30_000_000);
+    ring.set_retention_secs(5);
+    ring.push_video(make_video_pkt(
+        30_000_000, 30_000_000, 1_000_000, true, 128, true, None,
+    ));
+    assert_eq!(ring.stats().gop_count, 5);
+}
+
+#[test]
 fn rolling_window_with_pre_roll_margin_retains_slack_and_slices_requested_window() {
     let cfg = BufferConfig {
         duration_secs: 15,

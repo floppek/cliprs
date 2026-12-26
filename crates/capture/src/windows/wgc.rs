@@ -284,6 +284,10 @@ impl WgcCaptureBackend {
 }
 
 impl CaptureBackend for WgcCaptureBackend {
+    fn queue_drops(&self) -> Option<u64> {
+        Some(self.dropped_frame_count())
+    }
+
     fn name(&self) -> &str {
         "wgc-d3d11"
     }

@@ -43,7 +43,7 @@ use crate::overlay::{
     paint_in_app_overlay_in_rect, show_desktop_overlay, InAppOverlayState, OverlayNotification,
     OVERLAY_MARGIN_PX,
 };
-use crate::pipeline::{PipelineStats, RecordingPipeline};
+use crate::pipeline::{PendingSave, PipelineStats, RecordingPipeline};
 use crate::platform::{
     copy_file_to_clipboard, copy_text_to_clipboard, open_folder_selecting, set_start_with_windows,
 };
@@ -112,11 +112,6 @@ struct ActiveUploadJob {
     progress_bits: Arc<AtomicU32>,
     /// `Some(rx)` for GUI-initiated uploads; `None` when tracked by `cliprs-bg-dispatch`.
     rx: Option<Receiver<Result<(NestripUploadResponse, NestripCredentials)>>>,
-}
-
-/// Active asynchronous replay export polled on the always-alive background dispatcher thread.
-struct PendingSave {
-    rx: Receiver<Result<ExportReport>>,
 }
 
 /// Synchronized `nest.rip` credential/upload state shared with the background dispatcher thread.
@@ -261,6 +256,50 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         }),
     )
     .map_err(|err| ClipError::Config(format!("failed to launch native cliprs GUI: {err}")))
+}
+
+struct PendingTrash {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    size: u64,
+    deadline: Instant,
+}
+
+impl PendingTrash {
+    fn new(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("Expected a regular clip file"));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            modified: meta.modified()?,
+            size: meta.len(),
+            deadline: Instant::now() + Duration::from_secs(8),
+        })
+    }
+
+    fn recycle(&self) -> std::result::Result<(), String> {
+        let now = Self::new(&self.path).map_err(|e| e.to_string())?;
+        if self.modified != now.modified || self.size != now.size {
+            return Err("File changed during the undo period".into());
+        }
+        #[cfg(windows)]
+        {
+            trash::delete(&self.path).map_err(|e| e.to_string())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use trash::macos::{DeleteMethod, TrashContextExtMacos};
+            let mut trash = trash::TrashContext::new();
+            trash.set_delete_method(DeleteMethod::NsFileManager);
+            trash.delete(&self.path).map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            Err("Trash unavailable on this platform".into())
+        }
+    }
 }
 
 /// Root native `eframe` application state for the `cliprs` desktop shell.
@@ -571,6 +610,9 @@ impl CliprsApp {
     }
 
     fn sync_shared_config(&self) {
+        if let Some(pipeline) = self.pipeline.lock().as_ref() {
+            pipeline.set_retention_secs(self.config.retention_secs());
+        }
         *self.shared_config.lock() = self.config.clone();
     }
 
@@ -761,23 +803,49 @@ impl CliprsApp {
         }
     }
 
-    fn delete_clip(&mut self, path: &Path) {
-        let thumb_path = self
-            .library
-            .find_by_path(path)
-            .map(|c| c.thumbnail_path.clone());
+    fn store_favorites(&mut self, favorites: std::collections::BTreeSet<PathBuf>) {
+        self.config.favorites = favorites;
+        self.settings.sync_favorites(&self.config);
+        self.sync_shared_config();
+        if let Err(e) = self.config.save(&self.config_path) {
+            self.show_toast(
+                ToastKind::Error,
+                format!("Favorites changed for this session only: {e}"),
+            );
+        }
+    }
 
-        match std::fs::remove_file(path) {
-            Ok(()) => {
-                if let Some(thumb) = thumb_path {
-                    let _ = std::fs::remove_file(thumb);
-                }
+    fn delete_clip(&mut self, path: &Path) {
+        match PendingTrash::new(path) {
+            Ok(item) => {
                 self.editor.close_if_path(path);
-                self.library.remove_clip_by_path(path);
-                self.show_toast(ToastKind::Success, "Clip deleted");
+                self.library.pending_trash.push(item);
             }
-            Err(err) => {
-                self.show_toast(ToastKind::Error, format!("Could not delete clip: {err}"));
+            Err(e) => self.show_toast(ToastKind::Error, format!("Could not queue deletion: {e}")),
+        }
+    }
+
+    fn finish_deletions(&mut self, exiting: bool) {
+        while self
+            .library
+            .pending_trash
+            .first()
+            .is_some_and(|item| exiting || Instant::now() >= item.deadline)
+        {
+            let item = self.library.pending_trash.remove(0);
+            if let Err(err) = item.recycle() {
+                tracing::warn!(%err, "Could not recycle clip");
+                self.show_toast(ToastKind::Error, format!("Could not recycle clip: {err}"));
+                continue;
+            }
+            if let Some(clip) = self.library.find_by_path(&item.path) {
+                let _ = std::fs::remove_file(&clip.thumbnail_path);
+            }
+            self.library.remove_clip_by_path(&item.path);
+            if self.config.favorites.contains(&item.path) {
+                let mut favorites = self.config.favorites.clone();
+                favorites.remove(&item.path);
+                self.store_favorites(favorites);
             }
         }
     }
@@ -796,6 +864,12 @@ impl CliprsApp {
             Ok(new_path) => {
                 if new_path == old_path {
                     return;
+                }
+                if self.config.favorites.contains(old_path) {
+                    let mut favorites = self.config.favorites.clone();
+                    favorites.remove(old_path);
+                    favorites.insert(new_path.clone());
+                    self.store_favorites(favorites);
                 }
                 if let Some(updated_clip) = self.library.apply_renamed_clip(old_path, &new_path) {
                     self.editor
@@ -1298,9 +1372,9 @@ impl CliprsApp {
                         self.show_toast(
                             ToastKind::Success,
                             format!(
-                                "Saved '{name}' ({}) in {} ms",
-                                format_bytes(report.mux_stats.bytes_written),
-                                report.elapsed.as_millis()
+                                "Saved {:.1}s · {} · {name}",
+                                report.metadata.duration_secs,
+                                format_bytes(report.mux_stats.bytes_written)
                             ),
                         );
                     }
@@ -1630,7 +1704,8 @@ impl CliprsApp {
                 .as_ref()
                 .is_some_and(|s| s.is_running && !s.waiting_for_game)
                 && !self.user_paused.load(Ordering::Acquire);
-            let has_ui_job = self.editor.has_active_job()
+            let has_ui_job = !self.library.pending_trash.is_empty()
+                || self.editor.has_active_job()
                 || self.quick_compress.is_some()
                 || self.active_oauth.is_some()
                 || self.active_nestrip_verify.is_some()
@@ -1711,6 +1786,10 @@ impl CliprsApp {
             self.last_tray_refresh = Instant::now();
         }
 
+        self.finish_deletions(false);
+        if let Some(item) = self.library.pending_trash.first() {
+            ctx.request_repaint_after(item.deadline.saturating_duration_since(Instant::now()));
+        }
         // 6. Expire finished toast banners.
         if let Some(ref toast) = self.toast {
             if toast.created_at.elapsed() >= toast.duration {
@@ -1800,12 +1879,21 @@ impl CliprsApp {
         );
         let (audio, _) = resolve_audio_status_label(stats, &self.config.audio, self.has_pipeline);
         let memory = stats.map_or(0, |s| s.buffer.retained_bytes);
-        let details = format!(
+        let mut details = format!(
             "{source}  ·  {audio}\n{}\nBuffer memory: {} / {} MB",
             format_audio_status_tooltip(stats, &self.config.audio),
             format_bytes(memory as u64),
             self.config.buffer.max_memory_mb
         );
+        if let Some(s) = stats {
+            let drops = s
+                .queue_drops
+                .map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+            let fps = if s.is_running { s.capture_fps } else { 0.0 };
+            details.push_str(&format!("\nCapture: {} · {:.1} FPS (target {})\nQueue drops: {}\nEncoder: {} · {}\nReplay: {:.1}s / {}s",
+                s.capture_backend, fps, self.config.capture.fps, drops, s.encoder_backend, self.config.encoder.codec.display_label(),
+                s.buffer.buffered_duration_us as f64/1_000_000.0, self.config.retention_secs()));
+        }
         let fallback = stats.is_some_and(|s| s.capture_fallback_reason.is_some());
         let choosing_source = self.config.uses_portal()
             && stats.is_some_and(|s| s.is_running && s.captured_frames == 0);
@@ -1820,7 +1908,7 @@ impl CliprsApp {
             can_save: memory > 0,
             seconds: stats.filter(|_| !fallback).map_or(0, |s| {
                 (s.buffer.buffered_duration_us / 1_000_000)
-                    .min(u64::from(self.config.buffer.duration_secs))
+                    .min(u64::from(self.config.retention_secs()))
             }),
             details: &details,
         };
@@ -1971,6 +2059,7 @@ impl CliprsApp {
             return;
         }
         self.cleaned_up = true;
+        self.finish_deletions(true);
 
         self.stop_bg.store(true, Ordering::SeqCst);
         self.editor.stop_playback();
@@ -2016,6 +2105,33 @@ impl eframe::App for CliprsApp {
         self.handle_global_shortcuts(&ctx, was_recording_hotkey);
 
         self.render_header(ui);
+        if let Some(item) = self.library.pending_trash.first() {
+            let seconds = item
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil();
+            let count = self.library.pending_trash.len();
+            egui::Panel::bottom("undo_delete").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Moving {count} {} to {} in {seconds}s",
+                        if count == 1 { "clip" } else { "clips" },
+                        if cfg!(windows) {
+                            "Recycle Bin"
+                        } else {
+                            "Trash"
+                        }
+                    ));
+                    if ui
+                        .button(if count == 1 { "Undo" } else { "Undo all" })
+                        .clicked()
+                    {
+                        self.library.pending_trash.clear();
+                    }
+                });
+            });
+        }
         if self.active_tab != ActiveTab::Settings {
             components::cancel_hotkey_recording(&ctx);
             self.sync_hotkey_recording_suspension(false);
@@ -2049,6 +2165,7 @@ impl eframe::App for CliprsApp {
                             ui,
                             &save_hotkey,
                             &self.config.output_dir,
+                            &self.config.favorites,
                             ActiveClipJobs {
                                 compressing: compressing_info,
                                 uploading: uploading_info,
@@ -2087,6 +2204,13 @@ impl eframe::App for CliprsApp {
                                 }
                                 LibraryAction::RenameClip { old_path, new_stem } => {
                                     self.rename_clip_safely(&old_path, &new_stem, &ctx);
+                                }
+                                LibraryAction::ToggleFavorite(path) => {
+                                    let mut favorites = self.config.favorites.clone();
+                                    if !favorites.remove(&path) {
+                                        favorites.insert(path);
+                                    }
+                                    self.store_favorites(favorites);
                                 }
                                 LibraryAction::DeleteClip(path) => {
                                     self.delete_clip(&path);
@@ -2266,6 +2390,16 @@ fn should_handoff_to_daemon(
 fn format_hotkey_update_toast(old: &HotkeyConfig, new: &HotkeyConfig) -> String {
     let entries = [
         ("Save clip", old.save_clip.trim(), new.save_clip.trim()),
+        (
+            "Quick save A",
+            old.quick_save[0].trim(),
+            new.quick_save[0].trim(),
+        ),
+        (
+            "Quick save B",
+            old.quick_save[1].trim(),
+            new.quick_save[1].trim(),
+        ),
         (
             "Toggle recording",
             old.toggle_recording.trim(),
@@ -2663,7 +2797,7 @@ fn handle_bg_command(
     last_recovery_attempt: &mut Option<Instant>,
 ) {
     match cmd {
-        BgCommand::SaveClip => dispatch_bg_save_clip(ctx, pending_saves),
+        BgCommand::SaveClip => dispatch_bg_save_clip(ctx, pending_saves, None),
         BgCommand::ToggleRecording => dispatch_bg_toggle_recording(ctx, last_recovery_attempt),
         BgCommand::RetryCapture => dispatch_bg_retry_capture(ctx, last_recovery_attempt),
     }
@@ -2676,7 +2810,12 @@ fn handle_bg_hotkey_action(
     last_recovery_attempt: &mut Option<Instant>,
 ) {
     match action {
-        HotkeyAction::SaveClip => dispatch_bg_save_clip(ctx, pending_saves),
+        HotkeyAction::SaveClip => dispatch_bg_save_clip(ctx, pending_saves, None),
+        HotkeyAction::QuickSaveA | HotkeyAction::QuickSaveB => dispatch_bg_save_clip(
+            ctx,
+            pending_saves,
+            Some(usize::from(action == HotkeyAction::QuickSaveB)),
+        ),
         HotkeyAction::ToggleRecording => dispatch_bg_toggle_recording(ctx, last_recovery_attempt),
         HotkeyAction::ToggleMicMute => dispatch_bg_toggle_mic_mute(ctx),
         HotkeyAction::OpenLibrary => {
@@ -2698,7 +2837,7 @@ fn handle_bg_tray_command(
     last_recovery_attempt: &mut Option<Instant>,
 ) {
     match cmd {
-        TrayCommand::SaveClip => dispatch_bg_save_clip(ctx, pending_saves),
+        TrayCommand::SaveClip => dispatch_bg_save_clip(ctx, pending_saves, None),
         TrayCommand::ToggleRecording => dispatch_bg_toggle_recording(ctx, last_recovery_attempt),
         TrayCommand::OpenApp => {
             tracing::info!("Open Cliprs requested from system tray");
@@ -2732,12 +2871,17 @@ fn handle_bg_tray_command(
     }
 }
 
-fn dispatch_bg_save_clip(ctx: &BgDispatchContext, pending_saves: &mut Vec<PendingSave>) {
+fn dispatch_bg_save_clip(
+    ctx: &BgDispatchContext,
+    pending_saves: &mut Vec<PendingSave>,
+    slot: Option<usize>,
+) {
+    let (duration, badge) = PendingSave::parameters(&ctx.config.lock(), slot);
     let save_result = {
         let guard = ctx.pipeline.lock();
         guard
             .as_ref()
-            .map(|pipeline| pipeline.save_clip_to_output_dir(None))
+            .map(|pipeline| pipeline.save_clip_to_output_dir(duration))
     };
 
     match save_result {
@@ -2750,7 +2894,7 @@ fn dispatch_bg_save_clip(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
         }
         Some(Ok((path, rx))) => {
             tracing::info!(path = %path.display(), "triggered async replay clip save");
-            pending_saves.push(PendingSave { rx });
+            pending_saves.push(PendingSave { rx, badge });
             let _ = ctx.ui_tx.try_send(BgUiEvent::Toast(
                 ToastKind::Info,
                 "Saving replay clip…".to_string(),
@@ -2777,17 +2921,17 @@ fn dispatch_bg_save_clip(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
 }
 
 fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<PendingSave>) {
-    let mut completed: Vec<Result<ExportReport>> = Vec::new();
+    let mut completed = Vec::new();
     pending_saves.retain(|save| match save.rx.try_recv() {
         Ok(res) => {
-            completed.push(res);
+            completed.push((res, save.badge.clone()));
             false
         }
         Err(crossbeam_channel::TryRecvError::Empty) => true,
         Err(crossbeam_channel::TryRecvError::Disconnected) => false,
     });
 
-    for result in completed {
+    for (result, badge) in completed {
         let cfg = ctx.config.lock().clone();
         match result {
             Ok(report) => {
@@ -2804,13 +2948,12 @@ fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
                 }
                 // 2. Immediately fire desktop HUD / Notification Center banner.
                 if cfg.overlay.enabled {
-                    let save_hotkey = resolve_save_hotkey_display(&ctx.shared_hotkeys, &cfg);
                     let notif = OverlayNotification::clip_saved(
                         report.metadata.game_tag.as_deref(),
                         report.metadata.duration_secs,
                         report.mux_stats.bytes_written,
                     )
-                    .with_badge(&save_hotkey);
+                    .with_badge(&badge);
                     show_desktop_overlay(notif.clone(), &cfg.overlay);
                     let _ = ctx.ui_tx.try_send(BgUiEvent::ShowInAppOverlay(notif));
                 }
@@ -3310,6 +3453,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn undo_and_modified_clips_are_safe() {
+        let dir = tempdir().unwrap();
+        let clip = dir.path().join("test.mp4");
+        std::fs::write(&clip, b"first").unwrap();
+        let mut library = ClipLibrary::new();
+        library
+            .pending_trash
+            .push(PendingTrash::new(&clip).unwrap());
+        library.pending_trash.clear();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"first");
+        let pending = PendingTrash::new(&clip).unwrap();
+        std::fs::write(&clip, b"replacement").unwrap();
+        assert!(pending.recycle().is_err());
+        assert_eq!(std::fs::read(&clip).unwrap(), b"replacement");
+        assert!(PendingTrash::new(dir.path()).is_err());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    #[ignore = "moves one disposable test clip to the system trash"]
+    fn native_trash_smoke() {
+        let dir = tempdir().unwrap();
+        let clip = dir.path().join("cliprs-recycle-test.mp4");
+        std::fs::write(&clip, b"cliprs disposable test").unwrap();
+        PendingTrash::new(&clip).unwrap().recycle().unwrap();
+        assert!(!clip.exists());
+    }
+
+    #[test]
+    fn save_badges_follow_requested_duration() {
+        let mut cfg = AppConfig::default();
+        cfg.hotkeys.quick_save = ["F9".into(), "F10".into()];
+        assert_eq!(
+            PendingSave::parameters(&cfg, None),
+            (None, cfg.hotkeys.save_clip.clone())
+        );
+        assert_eq!(
+            PendingSave::parameters(&cfg, Some(0)),
+            (Some(60), "F9".into())
+        );
+        assert_eq!(
+            PendingSave::parameters(&cfg, Some(1)),
+            (Some(120), "F10".into())
+        );
+    }
+
+    #[test]
     fn sanitize_clip_rename_stem_validates_and_rejects_unsafe_names() {
         // Valid names
         assert_eq!(
@@ -3783,6 +3973,7 @@ mod tests {
     #[test]
     fn format_hotkey_update_toast_describes_single_and_multi_changes() {
         let old = HotkeyConfig {
+            quick_save: Default::default(),
             save_clip: "Alt+F10".to_string(),
             toggle_recording: "Alt+F9".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),

@@ -9,6 +9,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 /// Deadline-accumulating frame rate limiter ensuring WGC capture honors the configured FPS cap
 /// even on high-refresh-rate displays (144 Hz / 240 Hz), without halving framerate on jittery
 /// 60 Hz captures or bursting after static/idle desktop pauses.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct FrameRateLimiter {
     interval_us: i64,
@@ -16,6 +17,7 @@ pub(crate) struct FrameRateLimiter {
     next_due_us: Option<i64>,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl FrameRateLimiter {
     pub(crate) fn new(target_fps: u32) -> Self {
         let fps = target_fps.max(1) as i64;

@@ -117,7 +117,12 @@ pub fn run_wgc_worker() -> Result<()> {
             }
             Ok(())
         })?;
-        writeln!(out, "FRAME {}", frame.timestamp_us)?;
+        writeln!(
+            out,
+            "FRAME [{},{}]",
+            frame.timestamp_us,
+            wgc.dropped_frame_count()
+        )?;
     }
     wgc.stop()
 }
@@ -127,6 +132,7 @@ pub(super) struct Worker {
     lines: Receiver<String>,
     shared: Option<Shared>,
     pub label: Option<String>,
+    pub queue_drops: u64,
     last_reply: std::time::Instant,
 }
 
@@ -171,6 +177,7 @@ impl Worker {
             lines,
             shared: None,
             label: None,
+            queue_drops: 0,
             last_reply: std::time::Instant::now(),
         };
         let stdout = worker.child.stdout.take().ok_or_else(|| {
@@ -273,8 +280,9 @@ impl Worker {
         let stamp = msg
             .strip_prefix("FRAME ")
             .ok_or_else(|| WorkerError::Session(ClipError::Capture(msg.clone())))?;
-        let timestamp_us = serde_json::from_str(stamp)
+        let (timestamp_us, drops): (i64, u64) = serde_json::from_str(stamp)
             .map_err(|e| WorkerError::Session(ClipError::Capture(format!("WGC timestamp: {e}"))))?;
+        self.queue_drops = drops;
         let surface = self.shared.as_ref().ok_or_else(|| {
             WorkerError::Session(ClipError::Capture("WGC missing surface".into()))
         })?;

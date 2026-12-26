@@ -125,20 +125,27 @@ impl Header<'_> {
                             } else {
                                 ("Offline", DESTRUCTIVE)
                             };
-                            if self.seconds > 0 || self.live {
-                                ui.label(text_mono(
-                                    format_duration_short(self.seconds as f64),
-                                    12.5,
-                                    TEXT_PRIMARY,
-                                ))
-                                .on_hover_text(self.details);
-                            }
-                            if !self.live {
-                                ui.label(text_body(label)).on_hover_text(self.details);
-                            }
+                            let summary = if self.seconds > 0 || self.live {
+                                format_duration_short(self.seconds as f64)
+                            } else {
+                                label.to_owned()
+                            };
+                            let health = ui
+                                .add(
+                                    egui::Label::new(text_mono(summary, 12.5, TEXT_PRIMARY))
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text("Recording health");
                             let (r, status) =
-                                ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                            status.on_hover_text(self.details);
+                                ui.allocate_exact_size(Vec2::splat(9.0), Sense::click());
+                            let trigger = health
+                                .union(status)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            egui::Popup::menu(&trigger).width(308.0).show(|ui| {
+                                ui.strong(format!("Recording health · {label}"));
+                                ui.separator();
+                                ui.label(self.details);
+                            });
                             components::status_dot(ui.painter(), r.center(), dot, false);
                         });
                     },
@@ -173,7 +180,7 @@ mod tests {
             choosing_source: false,
             can_save: true,
             seconds: 120,
-            details: "",
+            details: "Capture metrics",
         };
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(940.0, 620.0));
         let render = |events| {
@@ -223,5 +230,11 @@ mod tests {
             Some(Action::Switch(ActiveTab::Settings))
         ));
         assert!(matches!(click("Save clip"), Some(Action::Save)));
+        assert!(click("2:00").is_none());
+        let (popup, _) = render(vec![]);
+        assert!(popup
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Capture metrics")));
     }
 }

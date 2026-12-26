@@ -287,6 +287,7 @@ impl AudioConfig {
 #[serde(default)]
 pub struct HotkeyConfig {
     pub save_clip: String,
+    pub quick_save: [String; 2],
     pub toggle_recording: String,
     pub toggle_mic_mute: String,
     pub open_library: String,
@@ -301,6 +302,7 @@ impl Default for HotkeyConfig {
 
         Self {
             save_clip: default_save_clip.to_string(),
+            quick_save: Default::default(),
             toggle_recording: "Alt+F9".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
             open_library: "Alt+F11".to_string(),
@@ -559,6 +561,8 @@ pub struct AppConfig {
     pub buffer: BufferConfig,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
+    pub favorites: std::collections::BTreeSet<PathBuf>,
+    pub quick_save_secs: [u32; 2],
     #[serde(default)]
     pub overlay: OverlayConfig,
     #[serde(default)]
@@ -584,6 +588,8 @@ impl Default for AppConfig {
             buffer: BufferConfig::default(),
             audio: AudioConfig::default(),
             hotkeys: HotkeyConfig::default(),
+            favorites: Default::default(),
+            quick_save_secs: [60, 120],
             overlay: OverlayConfig::default(),
             nestrip: NestripConfig::default(),
             output_dir: Self::default_output_dir(),
@@ -661,6 +667,17 @@ impl AppConfig {
         tracks.saturating_mul(audio.bitrate_kbps)
     }
 
+    pub fn retention_secs(&self) -> u32 {
+        self.hotkeys
+            .quick_save
+            .iter()
+            .zip(self.quick_save_secs)
+            .filter(|(key, _)| !key.trim().is_empty())
+            .fold(self.buffer.duration_secs, |longest, (_, secs)| {
+                longest.max(secs)
+            })
+    }
+
     /// Estimated single clip size in decimal megabytes (`10^6` bytes) for `buffer.duration_secs`.
     pub fn estimated_clip_mb(&self) -> f64 {
         let rate = self.video_bitrate_kbps() + self.active_audio_bitrate_kbps();
@@ -673,7 +690,7 @@ impl AppConfig {
         let total_audio_kbps = self.active_audio_bitrate_kbps();
         let total_kbps = f64::from(effective_video_kbps.saturating_add(total_audio_kbps));
         let clip_mb = total_kbps * f64::from(self.buffer.duration_secs) / 8000.0;
-        let ram_mib = clip_mb / 1.048_576;
+        let ram_mib = total_kbps * f64::from(self.retention_secs()) / 8000.0 / 1.048_576;
         let mb_per_minute = total_kbps * 60.0 / 8000.0;
         StorageEstimate {
             clip_mb,
@@ -721,6 +738,11 @@ impl AppConfig {
         self.buffer.validate()?;
         self.audio.validate()?;
         self.hotkeys.validate()?;
+        if self.quick_save_secs.iter().any(|s| !(5..=300).contains(s)) {
+            return Err(ClipError::Config(
+                "Quick saves must be 5 to 300 seconds".into(),
+            ));
+        }
         self.overlay.validate()?;
         self.nestrip.validate()?;
         if self.output_dir.as_os_str().is_empty() {
@@ -792,6 +814,23 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_saves_and_favorites_migrate_and_roundtrip() {
+        let mut cfg: AppConfig = toml::from_str("[hotkeys]\nsave_clip = 'Alt+K'").unwrap();
+        assert!(cfg.favorites.is_empty());
+        assert_eq!(cfg.retention_secs(), cfg.buffer.duration_secs);
+        let base = cfg.storage_estimate();
+        cfg.hotkeys.quick_save[1] = "F10".into();
+        cfg.favorites.insert(PathBuf::from("clips/Café.webm"));
+        assert_eq!(cfg.retention_secs(), 120);
+        assert!(cfg.storage_estimate().ram_mib > base.ram_mib);
+        assert_eq!(cfg.storage_estimate().clip_mb, base.clip_mb);
+        let decoded: AppConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(decoded, cfg);
+        cfg.quick_save_secs[0] = 301;
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn close_to_tray_defaults_true_and_roundtrips() {

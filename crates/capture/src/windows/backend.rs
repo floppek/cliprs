@@ -46,6 +46,13 @@ impl WindowsCapture {
 }
 
 impl CaptureBackend for WindowsCapture {
+    fn queue_drops(&self) -> Option<u64> {
+        match &self.source {
+            Some(Source::Wgc(worker)) => Some(worker.queue_drops),
+            _ => None,
+        }
+    }
+
     fn name(&self) -> &str {
         match self.source {
             Some(Source::Desktop(_)) => "dxgi-desktop-duplication",

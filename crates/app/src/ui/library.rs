@@ -90,6 +90,7 @@ pub struct ActiveClipJobs<'a> {
 /// User actions emitted from the clip library view to the root application shell.
 #[derive(Debug, Clone)]
 pub enum LibraryAction {
+    ToggleFavorite(PathBuf),
     OpenInEditor(Box<LibraryClip>),
     CopyToClipboard(PathBuf),
     UploadToNestrip(Box<LibraryClip>),
@@ -137,6 +138,8 @@ enum CardOutcome {
 
 /// Asynchronous clip library manager and UI state.
 pub struct ClipLibrary {
+    favorites_only: bool,
+    pub(super) pending_trash: Vec<super::PendingTrash>,
     clips: Vec<LibraryClip>,
     textures: HashMap<String, TextureHandle>,
     texture_lru: VecDeque<String>,
@@ -176,6 +179,8 @@ impl ClipLibrary {
             .ok();
 
         Self {
+            favorites_only: false,
+            pending_trash: Vec::new(),
             clips: Vec::new(),
             textures: HashMap::new(),
             texture_lru: VecDeque::new(),
@@ -621,6 +626,7 @@ impl ClipLibrary {
         ui: &mut Ui,
         save_hotkey: &str,
         output_dir: &Path,
+        favorites: &BTreeSet<PathBuf>,
         active_jobs: ActiveClipJobs<'_>,
     ) -> Option<LibraryAction> {
         let mut action: Option<LibraryAction> = None;
@@ -670,15 +676,21 @@ impl ClipLibrary {
         } else if self.clips.is_empty() && self.is_scanning {
             render_scanning_library_state(ui);
         } else {
-            let visible_indices = filter_and_sort_clips(
+            let mut visible_indices = filter_and_sort_clips(
                 &self.clips,
                 &self.search_query,
                 self.selected_tag.as_deref(),
                 self.sort,
             );
 
+            visible_indices.retain(|&i| {
+                let path = &self.clips[i].metadata.path;
+                (!self.favorites_only || favorites.contains(path))
+                    && self.pending_trash.iter().all(|item| &item.path != path)
+            });
             if visible_indices.is_empty() {
                 if render_filtered_empty_state(ui) {
+                    self.favorites_only = false;
                     self.search_query.clear();
                     self.selected_tag = None;
                 }
@@ -737,8 +749,8 @@ impl ClipLibrary {
                                                         clip,
                                                         texture,
                                                         card_width,
-                                                        compress_progress,
-                                                        upload_progress,
+                                                        (compress_progress, upload_progress),
+                                                        favorites.contains(&clip.metadata.path),
                                                         modal_open,
                                                     ) {
                                                         match outcome {
@@ -824,10 +836,12 @@ impl ClipLibrary {
                         if !self.clips.is_empty() {
                             ui.label(RichText::new("Clips").font(font_semibold(22.0)));
                             ui.add_space(SPACE_1);
-                            ui.label(text_secondary(format_library_stats(
-                                self.clips.len(),
-                                self.total_size_bytes(),
-                            )));
+                            if ui.available_width() > 850.0 {
+                                ui.label(text_secondary(format_library_stats(
+                                    self.clips.len(),
+                                    self.total_size_bytes(),
+                                )));
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !self.clips.is_empty()
@@ -861,6 +875,8 @@ impl ClipLibrary {
                                 self.focus_search_next_frame = false;
                                 return;
                             }
+                            ui.toggle_value(&mut self.favorites_only, "Favorites")
+                                .on_hover_text("Show favorite clips only");
                             let sorts =
                                 LibrarySort::ALL.map(|sort| (sort, sort.label().to_owned()));
                             let label = self.sort.label();
@@ -998,8 +1014,8 @@ fn render_clip_card(
     clip: &LibraryClip,
     texture: Option<&TextureHandle>,
     card_width: f32,
-    compress_progress: Option<f32>,
-    upload_progress: Option<f32>,
+    (compress_progress, upload_progress): (Option<f32>, Option<f32>),
+    favorite: bool,
     modal_open: bool,
 ) -> Option<CardOutcome> {
     let thumb_height = (card_width / TARGET_THUMB_ASPECT).round();
@@ -1068,6 +1084,17 @@ fn render_clip_card(
             OVERLAY_PILL_BG,
         );
 
+        if favorite {
+            components::overlay_pill(
+                &thumb_painter,
+                Pos2::new(thumb_rect.right() - SPACE_2, thumb_rect.top() + SPACE_2),
+                Align2::RIGHT_TOP,
+                "Favorite",
+                font_medium(11.0),
+                super::theme::STATUS_WARNING,
+                OVERLAY_PILL_BG,
+            );
+        }
         // Top-left codec · resolution · fps pill (e.g. `AV1 · 1080p60`).
         if clip.probe.height > 0 {
             let fps = clip.probe.fps.round().clamp(1.0, 240.0) as u32;
@@ -1217,6 +1244,19 @@ fn render_clip_card(
     let mut outcome = None;
     egui::Popup::menu(&more).width(188.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        if ui
+            .button(if favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            })
+            .clicked()
+        {
+            outcome = Some(CardOutcome::Action(LibraryAction::ToggleFavorite(
+                clip.metadata.path.clone(),
+            )));
+            ui.close();
+        }
         if ui.button("Copy clip").clicked() {
             outcome = Some(CardOutcome::Action(LibraryAction::CopyToClipboard(
                 clip.metadata.path.clone(),
@@ -1792,7 +1832,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    outcome = render_clip_card(ui, &clip, None, 320.0, None, None, false);
+                    outcome = render_clip_card(ui, &clip, None, 320.0, (None, None), false, false);
                 },
             );
             output.textures_delta.clear();
@@ -1808,6 +1848,21 @@ mod tests {
             render(vec![Event::PointerMoved(pos), button(true)]);
             render(vec![button(false)]).1
         };
+        render(vec![]);
+        assert!(click(Pos2::new(305.0, 199.0)).is_none());
+        let (shapes, _) = render(vec![]);
+        let favorite = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == "Add to favorites" => {
+                    Some(s.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("favorite action in clip menu");
+        assert!(
+            matches!(click(favorite), Some(CardOutcome::Action(LibraryAction::ToggleFavorite(path))) if path==clip.metadata.path)
+        );
         render(vec![]);
         assert!(click(Pos2::new(305.0, 199.0)).is_none());
         let (shapes, _) = render(vec![]);
@@ -2113,7 +2168,13 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(BG_CANVAS))
                 .show(ui, |ui| {
-                    let _ = library.show(ui, "F8", &output_dir, ActiveClipJobs::default());
+                    let _ = library.show(
+                        ui,
+                        "F8",
+                        &output_dir,
+                        &Default::default(),
+                        ActiveClipJobs::default(),
+                    );
                 });
         });
         assert!(!out.shapes.is_empty());
@@ -2147,6 +2208,7 @@ mod tests {
                         ui,
                         "F8",
                         &output_dir,
+                        &Default::default(),
                         ActiveClipJobs {
                             compressing: Some((&compress_path, 0.45)),
                             uploading: Some((&upload_path, 0.62)),
@@ -2164,7 +2226,13 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(BG_CANVAS))
                 .show(ui, |ui| {
-                    let _ = library.show(ui, "F8", &output_dir, ActiveClipJobs::default());
+                    let _ = library.show(
+                        ui,
+                        "F8",
+                        &output_dir,
+                        &Default::default(),
+                        ActiveClipJobs::default(),
+                    );
                 });
         });
         assert!(!out3.shapes.is_empty());

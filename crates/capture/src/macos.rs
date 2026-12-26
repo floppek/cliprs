@@ -1090,6 +1090,10 @@ impl Drop for MacOsScreenCaptureBackend {
 }
 
 impl CaptureBackend for MacOsScreenCaptureBackend {
+    fn queue_drops(&self) -> Option<u64> {
+        Some(self.dropped_frames())
+    }
+
     fn name(&self) -> &str {
         "macos-avfoundation"
     }

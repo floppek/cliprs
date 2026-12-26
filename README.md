@@ -84,6 +84,13 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 
 ---
 
+## New in the v0.3.6 development build
+
+- **Quick saves** — Set A and B to 5–300 seconds in Settings → Capture, then assign shortcuts in Settings → Hotkeys. Both start unbound, with lengths of 60 and 120 seconds. The primary shortcut keeps its own replay duration. All three share one buffer and the existing RAM cap. A warm-up period or a low cap can shorten a save. Notifications show the actual length and size.
+- **Recording health** — Click the header timer or status dot for measured FPS, capture queue drops when available, encoder, codec, audio status and memory use.
+- **Favorites** — Open a clip’s three-dot menu and choose **Add to favorites**. Select **Favorites** to filter the current search and game. Favorites follow in-app renames and are stored locally by path.
+- **Recoverable deletion** — After confirming deletion, select **Undo** within eight seconds. Quitting completes pending moves to the Recycle Bin or Trash. If the system refuses the move, cliprs leaves the clip in place.
+
 ## Good to Know
 
 - **AV1 on hybrid GPUs (Windows):** GPUs without native AV1 encoding (e.g., RTX 3070 + Intel UHD 770) fall back to cross-GPU staging (~26–35 fps at 1080p). Use **H.264** or **HEVC** on those systems for zero-copy 60 fps.
@@ -104,7 +111,7 @@ cargo test --workspace
 cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
-./scripts/bundle-macos.sh --dmg --tag v0.3.5
+./scripts/bundle-macos.sh --dmg --tag v0.3.6
 ```
 
 </details>

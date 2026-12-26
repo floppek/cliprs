@@ -12,6 +12,11 @@ use crate::media::{
 /// Platform-agnostic video capture source (e.g. Windows Graphics Capture, synthetic test pattern,
 /// or future macOS ScreenCaptureKit / Linux PipeWire backends).
 pub trait CaptureBackend: Send {
+    /// Frames dropped by a bounded capture queue, when the source has one.
+    fn queue_drops(&self) -> Option<u64> {
+        None
+    }
+
     /// Human-readable backend identifier (e.g. `"wgc-d3d11"`, `"test-pattern"`).
     fn name(&self) -> &str;
 

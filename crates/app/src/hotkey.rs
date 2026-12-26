@@ -24,14 +24,18 @@ pub const DEFAULT_HOTKEY_DEBOUNCE: Duration = Duration::from_millis(300);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
     SaveClip,
+    QuickSaveA,
+    QuickSaveB,
     ToggleRecording,
     ToggleMicMute,
     OpenLibrary,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::SaveClip,
+        Self::QuickSaveA,
+        Self::QuickSaveB,
         Self::ToggleRecording,
         Self::ToggleMicMute,
         Self::OpenLibrary,
@@ -40,6 +44,8 @@ impl HotkeyAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::SaveClip => "Save Clip",
+            Self::QuickSaveA => "Quick save A",
+            Self::QuickSaveB => "Quick save B",
             Self::ToggleRecording => "Toggle Recording",
             Self::ToggleMicMute => "Toggle Mic Mute",
             Self::OpenLibrary => "Open Library",
@@ -546,7 +552,7 @@ impl HotkeyBackend {
     }
 }
 
-type ParsedHotkeySlots = [(HotkeyAction, Option<(String, HotKey)>); 4];
+type ParsedHotkeySlots = [(HotkeyAction, Option<(String, HotKey)>); 6];
 
 /// System-wide hotkey manager supporting live rebinding, temporary suspension while recording a
 /// new shortcut, and per-action debouncing.
@@ -805,10 +811,12 @@ impl HotkeyManager {
             ),
             (HotkeyAction::ToggleMicMute, config.toggle_mic_mute.trim()),
             (HotkeyAction::OpenLibrary, config.open_library.trim()),
+            (HotkeyAction::QuickSaveA, config.quick_save[0].trim()),
+            (HotkeyAction::QuickSaveB, config.quick_save[1].trim()),
         ];
 
         let mut seen_ids = HashSet::new();
-        let mut parsed_vec = Vec::with_capacity(4);
+        let mut parsed_vec = Vec::with_capacity(raw_slots.len());
         for (action, spec) in raw_slots {
             if spec.is_empty() {
                 parsed_vec.push((action, None));
@@ -829,6 +837,8 @@ impl HotkeyManager {
             parsed_vec[1].clone(),
             parsed_vec[2].clone(),
             parsed_vec[3].clone(),
+            parsed_vec[4].clone(),
+            parsed_vec[5].clone(),
         ])
     }
 
@@ -896,9 +906,11 @@ impl HotkeyManager {
             previous.toggle_recording.trim(),
             previous.toggle_mic_mute.trim(),
             previous.open_library.trim(),
+            previous.quick_save[0].trim(),
+            previous.quick_save[1].trim(),
         ];
 
-        let mut changed_actions = [false; 4];
+        let mut changed_actions = [false; 6];
         for (idx, (action, target)) in desired.iter().enumerate() {
             let next_spec = target.as_ref().map_or("", |(s, _)| s.as_str());
             let spec_changed = !prev_specs[idx].eq_ignore_ascii_case(next_spec);
@@ -1229,11 +1241,33 @@ mod tests {
     }
 
     #[test]
+    fn quick_save_bindings_register_rebind_and_reject_duplicates() {
+        let mut mgr = HotkeyManager::new_mock(Duration::from_millis(250));
+        let cfg = HotkeyConfig {
+            quick_save: ["F9".into(), "F10".into()],
+            ..Default::default()
+        };
+        mgr.apply_config(&cfg).unwrap();
+        let shared = mgr.shared_map();
+        let lookup = |key| shared.lookup(parse_hotkey(key).unwrap().id());
+        assert_eq!(lookup("F9"), Some(HotkeyAction::QuickSaveA));
+        assert_eq!(lookup("F10"), Some(HotkeyAction::QuickSaveB));
+        let mut updated = cfg.clone();
+        updated.quick_save[1] = "f9".into();
+        assert!(mgr.apply_live_hotkeys(&cfg, &updated).is_err());
+        assert_eq!(lookup("F10"), Some(HotkeyAction::QuickSaveB));
+        updated.quick_save[1].clear();
+        mgr.apply_live_hotkeys(&cfg, &updated).unwrap();
+        assert_eq!(lookup("F10"), None);
+    }
+
+    #[test]
     fn suspend_and_resume_unregisters_os_clears_shared_and_restores_bindings() {
         let mut mgr = HotkeyManager::new_mock(Duration::from_millis(250));
         let shared = mgr.shared_map();
 
         let cfg = HotkeyConfig {
+            quick_save: Default::default(),
             save_clip: "Ctrl+Shift+S".to_string(),
             toggle_recording: "Alt+F9".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
@@ -1311,6 +1345,7 @@ mod tests {
         let shared = mgr.shared_map();
 
         let initial = HotkeyConfig {
+            quick_save: Default::default(),
             save_clip: "Alt+F10".to_string(),
             toggle_recording: "Ctrl+Shift+S".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
@@ -1320,6 +1355,7 @@ mod tests {
 
         // Swap SaveClip and ToggleRecording (simulating clicking "Use Ctrl+Shift+S default").
         let swapped = HotkeyConfig {
+            quick_save: Default::default(),
             save_clip: "Ctrl+Shift+S".to_string(),
             toggle_recording: "Alt+F10".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
@@ -1348,6 +1384,7 @@ mod tests {
             mock.rejected.insert(blocked.id());
         }
         let attempt = HotkeyConfig {
+            quick_save: Default::default(),
             save_clip: "Super+Space".to_string(),
             ..swapped.clone()
         };

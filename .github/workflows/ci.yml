@@ -96,3 +96,6 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Verify macOS Trash with a disposable clip
+        run: cargo test --locked -p cliprs --lib native_trash_smoke -- --ignored

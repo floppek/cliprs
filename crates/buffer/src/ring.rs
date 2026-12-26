@@ -351,6 +351,7 @@ impl RingState {
 /// read lock (performing only `Bytes::clone` reference count increments) while packet
 /// ingestion runs in amortized O(1) time.
 pub struct ReplayRingBuffer {
+    retention_secs: std::sync::atomic::AtomicU32,
     config: BufferConfig,
     max_memory_bytes: usize,
     timestamp_policy: TimestampPolicy,
@@ -394,6 +395,7 @@ impl ReplayRingBuffer {
         timestamp_policy: TimestampPolicy,
     ) -> Self {
         Self {
+            retention_secs: std::sync::atomic::AtomicU32::new(config.duration_secs),
             config,
             max_memory_bytes,
             timestamp_policy,
@@ -416,10 +418,18 @@ impl ReplayRingBuffer {
         self.timestamp_policy
     }
 
+    /// Adjust the shared history without clearing it or changing the default snapshot length.
+    pub fn set_retention_secs(&self, secs: u32) {
+        self.retention_secs.store(
+            secs.max(self.config.duration_secs),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     fn retention_window_us(&self) -> u64 {
         u64::from(
-            self.config
-                .duration_secs
+            self.retention_secs
+                .load(std::sync::atomic::Ordering::Relaxed)
                 .saturating_add(self.config.pre_roll_margin_secs),
         )
         .saturating_mul(1_000_000)

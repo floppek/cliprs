@@ -358,6 +358,10 @@ fn resolve_sck_dimensions(preset: ResolutionPreset, display_w: u32, display_h: u
 }
 
 impl CaptureBackend for MacOsSckCaptureBackend {
+    fn queue_drops(&self) -> Option<u64> {
+        Some(self.dropped_frame_count())
+    }
+
     fn name(&self) -> &str {
         "macos-screencapturekit"
     }

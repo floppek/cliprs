@@ -173,6 +173,10 @@ impl ActiveCaptureContext {
 }
 
 impl CaptureBackend for ActiveCaptureContext {
+    fn queue_drops(&self) -> Option<u64> {
+        self.backend.queue_drops()
+    }
+
     fn name(&self) -> &str {
         self.backend.name()
     }

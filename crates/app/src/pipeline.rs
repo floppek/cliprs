@@ -23,6 +23,24 @@ use cliprs_encoder::create_video_encoder_with_preset;
 use crossbeam_channel::{bounded, Receiver};
 use parking_lot::Mutex;
 
+/// Keep the triggering binding with its own export, even when several saves overlap.
+pub(crate) struct PendingSave {
+    pub rx: Receiver<Result<ExportReport>>,
+    pub badge: String,
+}
+
+impl PendingSave {
+    pub fn parameters(config: &AppConfig, slot: Option<usize>) -> (Option<u32>, String) {
+        match slot {
+            Some(i) => (
+                Some(config.quick_save_secs[i]),
+                config.hotkeys.quick_save[i].clone(),
+            ),
+            None => (None, config.hotkeys.save_clip.clone()),
+        }
+    }
+}
+
 /// Snapshot of live runtime metrics from [`RecordingPipeline`].
 #[derive(Debug, Clone, Default)]
 pub struct PipelineStats {
@@ -32,6 +50,8 @@ pub struct PipelineStats {
     pub capture_fallback_reason: Option<String>,
     pub encoder_backend: String,
     pub encoder_is_hardware: bool,
+    pub capture_fps: f64,
+    pub queue_drops: Option<u64>,
     pub captured_frames: u64,
     pub encoded_packets: u64,
     pub keyframes_encoded: u64,
@@ -49,6 +69,8 @@ struct SharedPipelineMetrics {
     capture_fallback_reason: Option<String>,
     encoder_backend: String,
     encoder_is_hardware: bool,
+    capture_fps: f64,
+    queue_drops: Option<u64>,
     captured_frames: u64,
     encoded_packets: u64,
     keyframes_encoded: u64,
@@ -99,6 +121,7 @@ impl RecordingPipeline {
     pub fn new(config: AppConfig) -> Result<Self> {
         config.validate()?;
         let ring_buffer = Arc::new(ReplayRingBuffer::new(config.buffer.clone()));
+        ring_buffer.set_retention_secs(config.retention_secs());
         let exporter = Arc::new(ClipExporter::new()?);
 
         Ok(Self {
@@ -413,6 +436,10 @@ impl RecordingPipeline {
         Ok(())
     }
 
+    pub fn set_retention_secs(&self, secs: u32) {
+        self.ring_buffer.set_retention_secs(secs);
+    }
+
     /// Snapshot live pipeline and ring buffer metrics without blocking capture.
     pub fn stats(&self) -> PipelineStats {
         let buffer = self.ring_buffer.stats();
@@ -424,6 +451,8 @@ impl RecordingPipeline {
             capture_fallback_reason: m.capture_fallback_reason.clone(),
             encoder_backend: m.encoder_backend.clone(),
             encoder_is_hardware: m.encoder_is_hardware,
+            capture_fps: m.capture_fps,
+            queue_drops: m.queue_drops,
             captured_frames: m.captured_frames,
             encoded_packets: m.encoded_packets,
             keyframes_encoded: m.keyframes_encoded,
@@ -653,9 +682,19 @@ fn run_pipeline_worker(
 
     let poll_timeout = Duration::from_millis(50);
     let mut encoder_initialized = false;
+    let mut sample_start = std::time::Instant::now();
+    let mut frames = 0u32;
     let mut video_clock_offset_us: Option<i64> = None;
 
     while !stop_requested.load(Ordering::Acquire) {
+        let elapsed = sample_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let mut m = metrics.lock();
+            m.capture_fps = f64::from(frames) / elapsed.as_secs_f64();
+            m.queue_drops = capture_ctx.queue_drops();
+            frames = 0;
+            sample_start = std::time::Instant::now();
+        }
         let mut frame = match capture_ctx.next_frame(poll_timeout) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
@@ -666,6 +705,7 @@ fn run_pipeline_worker(
             }
         };
 
+        frames += 1;
         // Anchor the video backend's capture clock onto the shared A/V monotonic timeline on
         // the first frame while preserving the capture source's exact frame-to-frame cadence.
         let offset = *video_clock_offset_us
