@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Version v0.3.5](https://img.shields.io/badge/version-v0.3.5-blue)](https://github.com/floppek/cliprs/releases/latest)
+[![Version v0.3.6](https://img.shields.io/badge/version-v0.3.6-blue)](https://github.com/floppek/cliprs/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -21,8 +21,8 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 Grab the latest published build from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/latest):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.5-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.5-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.6-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.6-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >
@@ -84,7 +84,7 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 
 ---
 
-## New in the v0.3.6 development build
+## New in v0.3.6
 
 - **Quick saves** — Set A and B to 5–300 seconds in Settings → Capture, then assign shortcuts in Settings → Hotkeys. Both start unbound, with lengths of 60 and 120 seconds. The primary shortcut keeps its own replay duration. All three share one buffer and the existing RAM cap. A warm-up period or a low cap can shorten a save. Notifications show the actual length and size.
 - **Recording health** — Click the header timer or status dot for measured FPS, capture queue drops when available, encoder, codec, audio status and memory use.
