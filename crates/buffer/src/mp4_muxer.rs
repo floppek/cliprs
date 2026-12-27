@@ -70,6 +70,7 @@ pub fn audio_handler_name(kind: AudioTrackKind) -> &'static str {
 /// Mux `snapshot` into a fast-start `.mp4` file at `path` using an atomic `.mp4.part`
 /// temporary sibling file and rename.
 pub fn write_mp4_to_file(snapshot: &ClipSnapshot, path: &Path) -> Result<MuxStats> {
+    cliprs_common::storage::check_export(path, snapshot.total_payload_bytes() as u64)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

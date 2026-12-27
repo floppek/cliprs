@@ -97,6 +97,22 @@ pub fn run_daemon(
         }
     };
 
+    if !options.no_hotkeys && config.overlay.enabled {
+        let missing = hotkeys
+            .as_ref()
+            .map(HotkeyManager::shared_map)
+            .unwrap_or_default()
+            .unavailable(&config.hotkeys);
+        if !missing.is_empty() {
+            show_desktop_overlay(
+                OverlayNotification::error(format!(
+                    "{} unavailable. Rebind in Settings → Hotkeys.",
+                    missing.join(", ")
+                )),
+                &config.overlay,
+            );
+        }
+    }
     let save_hotkey_display = hotkeys
         .as_ref()
         .and_then(|h| h.binding_for(HotkeyAction::SaveClip))
@@ -165,12 +181,7 @@ pub fn run_daemon(
                     play_save_chime();
                 }
                 if config.overlay.enabled {
-                    let notif = OverlayNotification::clip_saved(
-                        report.metadata.game_tag.as_deref(),
-                        report.metadata.duration_secs,
-                        report.mux_stats.bytes_written,
-                    )
-                    .with_badge(&save.badge);
+                    let notif = save.info.notification(&report);
                     show_desktop_overlay(notif, &config.overlay);
                 }
                 if config.copy_path_on_save {
@@ -372,12 +383,25 @@ pub fn run_daemon(
             }
         }
 
-        let sleep_ms = if in_flight_saves.is_empty() && (user_paused || !pipeline.is_running()) {
-            100
-        } else {
+        // Wake on native input instead of repeatedly polling an empty queue.
+        let wait_ms = if in_flight_saves.is_empty() { 100 } else { 25 };
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+            };
+            // SAFETY: no external handles. The next iteration drains the thread message queue.
+            unsafe {
+                let _ =
+                    MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+        #[cfg(not(windows))]
+        thread::sleep(Duration::from_millis(if pipeline.is_running() {
             25
-        };
-        thread::sleep(Duration::from_millis(sleep_ms));
+        } else {
+            wait_ms
+        }));
     }
 
     // Drain any in-flight clip saves before shutting down cleanly.
@@ -481,10 +505,10 @@ fn trigger_save_clip(
     slot: Option<usize>,
 ) {
     let (duration, badge) = PendingSave::parameters(config, slot);
-    match pipeline.save_clip_to_output_dir(duration) {
-        Ok((path, rx)) => {
+    match pipeline.begin_save(duration, badge) {
+        Ok((path, save)) => {
             tracing::info!(path = %path.display(), "triggered async replay clip save");
-            in_flight.push(PendingSave { rx, badge });
+            in_flight.push(save);
         }
         Err(err) => {
             tracing::warn!(error = %err, "could not save replay clip");

@@ -25,6 +25,7 @@ pub enum Action {
     Switch(ActiveTab),
     Save,
     Toggle,
+    CopyDiagnostics,
 }
 
 impl Header<'_> {
@@ -145,6 +146,17 @@ impl Header<'_> {
                                 ui.strong(format!("Recording health · {label}"));
                                 ui.separator();
                                 ui.label(self.details);
+                                ui.separator();
+                                if ui
+                                    .button("Copy diagnostics")
+                                    .on_hover_text(
+                                        "Excludes game titles, file paths and account details",
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::CopyDiagnostics);
+                                    ui.close();
+                                }
                             });
                             components::status_dot(ui.painter(), r.center(), dot, false);
                         });
@@ -236,5 +248,26 @@ mod tests {
             .shapes
             .iter()
             .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Capture metrics")));
+        let pos = popup
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Copy diagnostics" => {
+                    Some(s.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(vec![Event::PointerMoved(pos), press(true)]);
+        assert!(matches!(
+            render(vec![press(false)]).1,
+            Some(Action::CopyDiagnostics)
+        ));
     }
 }

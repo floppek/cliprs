@@ -455,6 +455,7 @@ where
     };
 
     let mut plan = calculate_compression_plan(&target)?;
+    cliprs_common::storage::check_export(output, plan.estimated_total_bytes)?;
     let mut attempts = 0u32;
 
     progress_cb(0.0);

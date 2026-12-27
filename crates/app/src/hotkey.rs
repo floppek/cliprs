@@ -41,6 +41,18 @@ impl HotkeyAction {
         Self::OpenLibrary,
     ];
 
+    pub fn spec(self, keys: &HotkeyConfig) -> &str {
+        match self {
+            Self::SaveClip => &keys.save_clip,
+            Self::ToggleRecording => &keys.toggle_recording,
+            Self::ToggleMicMute => &keys.toggle_mic_mute,
+            Self::OpenLibrary => &keys.open_library,
+            Self::QuickSaveA => &keys.quick_save[0],
+            Self::QuickSaveB => &keys.quick_save[1],
+        }
+        .trim()
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::SaveClip => "Save Clip",
@@ -460,6 +472,27 @@ impl SharedHotkeyMap {
     /// Return the active display shortcut string for `action`, if registered.
     pub fn binding_for(&self, action: HotkeyAction) -> Option<String> {
         self.state.lock().labels.get(&action).cloned()
+    }
+
+    /// Compare saved shortcuts with what the OS actually registered.
+    pub fn unavailable(&self, keys: &HotkeyConfig) -> Vec<String> {
+        let state = self.state.lock();
+        HotkeyAction::ALL
+            .into_iter()
+            .filter_map(|a| {
+                let spec = a.spec(keys);
+                if spec.is_empty()
+                    || state
+                        .labels
+                        .get(&a)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(spec))
+                {
+                    None
+                } else {
+                    Some(spec.to_owned())
+                }
+            })
+            .collect()
     }
 
     /// Resolve a single global hotkey event against the live binding table and `debouncer`.
@@ -1238,6 +1271,27 @@ mod tests {
             verified_count >= 250,
             "expected comprehensive coverage across egui::Key::ALL, got {verified_count}"
         );
+    }
+
+    #[test]
+    fn rejected_optional_shortcut_is_reported_until_rebound() {
+        let mut mgr = HotkeyManager::new_mock(Duration::from_millis(250));
+        let blocked = parse_hotkey("F10").unwrap();
+        if let HotkeyBackend::Mock(ref mut mock) = mgr.inner {
+            mock.rejected.insert(blocked.id());
+        }
+        let cfg = HotkeyConfig {
+            quick_save: ["F10".into(), String::new()],
+            ..Default::default()
+        };
+        mgr.apply_config(&cfg).unwrap();
+        assert_eq!(mgr.shared_map().unavailable(&cfg), ["F10"]);
+        let next = HotkeyConfig {
+            quick_save: ["Ctrl+F10".into(), String::new()],
+            ..cfg.clone()
+        };
+        mgr.apply_live_hotkeys(&cfg, &next).unwrap();
+        assert!(mgr.shared_map().unavailable(&next).is_empty());
     }
 
     #[test]

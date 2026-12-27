@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Version v0.3.6](https://img.shields.io/badge/version-v0.3.6-blue)](https://github.com/floppek/cliprs/releases/latest)
+[![Version v0.3.7](https://img.shields.io/badge/version-v0.3.7-blue)](https://github.com/floppek/cliprs/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -21,8 +21,8 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 Grab the latest published build from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/latest):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.6-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.6-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.7-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.7-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >
@@ -84,6 +84,14 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 
 ---
 
+## New in v0.3.7
+
+- **Recording health** — click the timer or status dot and choose **Copy diagnostics** to get a local, shareable summary. The report excludes game and window titles, device names, paths, credentials, and raw errors. Nothing is sent automatically.
+- **Save warnings** — a short replay can mean the buffer is filling or older frames were evicted to stay under the RAM cap. For repeated RAM warnings, raise the memory cap or lower the bitrate in Settings → Capture.
+- **Storage** — Settings → Storage shows free space and warns below 1 GiB. Exports check the destination when space information is available. Estimates include 1 MiB of headroom. Actual output sizes and free space can change during an export.
+- **Shortcuts** — if the OS rejects a binding, use **Rebind** in Settings → Hotkeys.
+- **Library** — local probe metadata is cached alongside thumbnails. Refresh checks file size and modification time. Saving a replay adds it without scanning the entire folder.
+
 ## New in v0.3.6
 
 - **Quick saves** — Set A and B to 5–300 seconds in Settings → Capture, then assign shortcuts in Settings → Hotkeys. Both start unbound, with lengths of 60 and 120 seconds. The primary shortcut keeps its own replay duration. All three share one buffer and the existing RAM cap. A warm-up period or a low cap can shorten a save. Notifications show the actual length and size.
@@ -111,7 +119,7 @@ cargo test --workspace
 cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
-./scripts/bundle-macos.sh --dmg --tag v0.3.6
+./scripts/bundle-macos.sh --dmg --tag v0.3.7
 ```
 
 </details>

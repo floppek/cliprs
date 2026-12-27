@@ -177,6 +177,8 @@ pub struct SettingsView {
     section: Section,
     draft: AppConfig,
     output_dir_text: String,
+    disk: DiskStatus,
+    pub(super) unavailable_keys: Vec<String>,
     voice_chat_processes_text: String,
     game_allowlist_text: String,
     displays: Vec<DisplayDescriptor>,
@@ -218,6 +220,8 @@ impl SettingsView {
             section: Section::General,
             draft,
             output_dir_text,
+            disk: Default::default(),
+            unavailable_keys: Vec::new(),
             voice_chat_processes_text,
             game_allowlist_text,
             displays: Vec::new(),
@@ -1243,14 +1247,28 @@ impl SettingsView {
     fn render_hotkeys_group(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
         let mut reset_defaults = false;
         let mut hotkey_changed = false;
-        let duplicates = detect_duplicate_hotkeys(&[
+        let specs = [
             self.draft.hotkeys.save_clip.as_str(),
             self.draft.hotkeys.toggle_recording.as_str(),
             self.draft.hotkeys.toggle_mic_mute.as_str(),
             self.draft.hotkeys.open_library.as_str(),
             self.draft.hotkeys.quick_save[0].as_str(),
             self.draft.hotkeys.quick_save[1].as_str(),
-        ]);
+        ];
+        let duplicates = detect_duplicate_hotkeys(&specs);
+        let issues: [Option<&str>; 6] = std::array::from_fn(|i| {
+            if duplicates[i] {
+                Some("Duplicate shortcut")
+            } else if self
+                .unavailable_keys
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(specs[i].trim()))
+            {
+                Some("Unavailable")
+            } else {
+                None
+            }
+        });
 
         let reset_label = format!("Use {DEFAULT_SAVE_CLIP_HOTKEY} default");
         settings_group_with_action(
@@ -1269,7 +1287,7 @@ impl SettingsView {
                     "Save the default replay duration (required)",
                     &mut self.draft.hotkeys.save_clip,
                     true,
-                    duplicates[0],
+                    issues[0],
                 ) {
                     hotkey_changed = true;
                 }
@@ -1282,7 +1300,7 @@ impl SettingsView {
                     "Pause or resume background capture",
                     &mut self.draft.hotkeys.toggle_recording,
                     false,
-                    duplicates[1],
+                    issues[1],
                 ) {
                     hotkey_changed = true;
                 }
@@ -1295,7 +1313,7 @@ impl SettingsView {
                     "Mute or unmute microphone track",
                     &mut self.draft.hotkeys.toggle_mic_mute,
                     false,
-                    duplicates[2],
+                    issues[2],
                 ) {
                     hotkey_changed = true;
                 }
@@ -1308,7 +1326,7 @@ impl SettingsView {
                     "Bring cliprs library window to front",
                     &mut self.draft.hotkeys.open_library,
                     false,
-                    duplicates[3],
+                    issues[3],
                 ) {
                     hotkey_changed = true;
                 }
@@ -1325,7 +1343,7 @@ impl SettingsView {
                         ),
                         &mut self.draft.hotkeys.quick_save[i],
                         false,
-                        duplicates[4 + i],
+                        issues[4 + i],
                     );
                 }
                 ui.add_space(SPACE_1);
@@ -1434,6 +1452,7 @@ impl SettingsView {
                     }
                 },
             );
+            self.disk.show(ui, &self.draft.output_dir);
         });
     }
 
@@ -2339,15 +2358,21 @@ fn render_hotkey_settings_row(
     description: &str,
     value: &mut String,
     required: bool,
-    is_duplicate: bool,
+    issue: Option<&str>,
 ) -> bool {
     let mut changed = false;
     let mut status = validate_hotkey_field(value, required);
-    if status == HotkeyValidation::Valid && is_duplicate {
-        status = HotkeyValidation::Invalid("Duplicate shortcut".to_string());
+    if let Some(msg) = issue {
+        status = HotkeyValidation::Invalid(msg.to_string());
     }
 
-    components::settings_row(ui, title, Some(description), |ui| {
+    let unavailable = issue == Some("Unavailable");
+    let hint = if unavailable {
+        "Unavailable. Another app may be using this shortcut."
+    } else {
+        description
+    };
+    components::settings_row(ui, title, Some(hint), |ui| {
         ui.spacing_mut().item_spacing.x = SPACE_2;
 
         // Trailing fixed-width status slot keeps all hotkey controls vertically aligned.
@@ -2430,8 +2455,14 @@ fn render_hotkey_settings_row(
         }
 
         // Fixed 148px click-to-record tactile keycap button
-        if components::hotkey_recorder(ui, id_salt, value, required, HOTKEY_FIELD_WIDTH).changed() {
-            changed = true;
+        let recorder =
+            components::hotkey_recorder(ui, id_salt, value, required, HOTKEY_FIELD_WIDTH);
+        changed |= recorder.changed();
+        if unavailable {
+            if ui.button("Rebind").clicked() {
+                components::start_rebind(ui.ctx(), recorder.id);
+            }
+            return;
         }
 
         // Concise DESTRUCTIVE inline error message beside the control when invalid
@@ -2459,6 +2490,65 @@ fn format_mb_compact(mb: f64) -> String {
         format!("{mb:.0} MB")
     } else {
         format!("{mb:.1} MB")
+    }
+}
+
+#[derive(Default)]
+struct DiskStatus {
+    folder: PathBuf,
+    checked: Option<std::time::Instant>,
+    pending: Option<crossbeam_channel::Receiver<Option<u64>>>,
+    free: Option<u64>,
+}
+
+impl DiskStatus {
+    fn show(&mut self, ui: &mut Ui, folder: &Path) {
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(free) => {
+                    self.free = free;
+                    self.pending = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.pending = None,
+                Err(_) => {}
+            }
+        }
+        if self.pending.is_none()
+            && (self.folder != folder || self.checked.is_none_or(|t| t.elapsed().as_secs() >= 15))
+        {
+            self.checked = Some(std::time::Instant::now());
+            if self.folder != folder {
+                self.free = None;
+            }
+            self.folder = folder.to_owned();
+            let path = folder.to_owned();
+            let ctx = ui.ctx().clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            self.pending = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(cliprs_common::storage::available(&path));
+                ctx.request_repaint();
+            });
+        }
+        let (msg, color) = match self.free.filter(|_| self.folder == folder) {
+            Some(n) if n < cliprs_common::storage::LOW_SPACE => (
+                format!(
+                    "Low disk space · {} free. Free space or change the clips folder.",
+                    format_bytes(n)
+                ),
+                STATUS_WARNING,
+            ),
+            Some(n) => (
+                format!("{} available on the clips drive", format_bytes(n)),
+                TEXT_MUTED,
+            ),
+            None if self.pending.is_some() => ("Checking disk space…".into(), TEXT_MUTED),
+            None => ("Available space unknown".into(), TEXT_MUTED),
+        };
+        ui.label(RichText::new(msg).color(color).font(font_regular(12.0)));
     }
 }
 
@@ -3315,6 +3405,8 @@ mod tests {
             )
         };
 
+        // Simulate an OS reservation so the alternative entry point is exercised too.
+        view.unavailable_keys.push(cfg.hotkeys.save_clip.clone());
         // Initial render so widgets register their exact rects.
         assert!(run_settings(&ctx, &mut view, &cfg, vec![], egui::Modifiers::NONE).is_empty());
 
@@ -3361,6 +3453,22 @@ mod tests {
             reset_btn_rect.is_positive(),
             "expected '{reset_label}' button text in SettingsView"
         );
+
+        let rebind = probe_out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Rebind" => {
+                    Some(s.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("unavailable binding should show Rebind");
+        assert!(click_at(&ctx, &mut view, &cfg, rebind).is_empty());
+        assert!(components::is_recording_hotkey(&ctx));
+        components::cancel_hotkey_recording(&ctx);
+        view.unavailable_keys.clear();
+        let _ = run_settings(&ctx, &mut view, &cfg, vec![], egui::Modifiers::NONE);
 
         // 1. Click Save Clip pill -> enters recording mode.
         let click_actions = click_at(&ctx, &mut view, &cfg, save_clip_rect.center());

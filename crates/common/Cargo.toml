@@ -11,6 +11,7 @@ description = "Shared domain types, configuration, errors, and backend traits fo
 bytes.workspace = true
 chrono.workspace = true
 directories.workspace = true
+fs2 = "0.4.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

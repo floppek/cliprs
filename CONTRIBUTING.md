@@ -8,6 +8,12 @@ Thanks for helping make `cliprs` a fast, lightweight, zero-bloat open-source gam
 - **Windows 10/11 (primary target):** MSVC Build Tools + Windows SDK (`x86_64-pc-windows-msvc`). No FFmpeg DLLs required.
 - **macOS (Apple Silicon):** Xcode Command Line Tools (for native ScreenCaptureKit + AppKit Objective-C shims). Optional `brew install ffmpeg` for VideoToolbox/x264 encoding and editor preview decoding.
 
+## Local build storage
+
+The dev and test profiles omit debug symbols and disable incremental compilation to keep `target/debug` smaller. Cargo still reuses unchanged dependencies. Rebuilding an edited crate may take longer.
+
+To opt back in for a debugging session, set `CARGO_PROFILE_DEV_DEBUG=2` and `CARGO_INCREMENTAL=1`. For test debug symbols, set `CARGO_PROFILE_TEST_DEBUG=2`. These settings leave the release profile unchanged. Changing build settings can create another set of artifacts.
+
 ## Before Opening a Pull Request
 
 Run the same checks enforced by GitHub Actions CI:

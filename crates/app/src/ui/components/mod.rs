@@ -13,6 +13,7 @@ pub use buttons::{
     destructive_button, ghost_button, icon_button, primary_button, primary_button_with_hotkey,
     secondary_button,
 };
+pub(crate) use controls::start_rebind;
 pub use controls::{
     cancel_hotkey_recording, dropdown_select, egui_key_to_hotkey_string, hotkey_badge,
     hotkey_recorder, is_recording_hotkey, password_field, search_input, segmented_control,

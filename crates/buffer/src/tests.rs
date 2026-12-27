@@ -410,10 +410,14 @@ fn hard_memory_cap_evicts_oldest_gops_and_bounds_retained_bytes() {
     let stats = ring.stats();
     assert!(stats.retained_bytes <= cap_bytes);
     assert!(stats.evicted_gops >= 18);
+    assert!(ring.memory_limited());
+    assert_eq!(ring.retained_bytes(), stats.retained_bytes);
     assert!(stats.gop_count >= 1);
 
     let snap = ring.snapshot(None).expect("snapshot after memory eviction");
     assert!(snap.video_packets[0].is_keyframe);
+    ring.clear();
+    assert!(!ring.memory_limited());
 }
 
 #[test]
@@ -945,6 +949,75 @@ fn extract_samples_via_sample_tables<'a>(
     }
     assert_eq!(sample_idx, stsz.len());
     samples
+}
+
+/// Reproduce the packet-path comparison and check a long simulated capture with repeated saves.
+#[test]
+#[ignore = "manual performance measurement"]
+fn replay_workload_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let ring = ReplayRingBuffer::new(BufferConfig {
+        duration_secs: 30,
+        max_memory_mb: 32,
+        pre_roll_margin_secs: 0,
+    });
+    let out = tempdir().unwrap();
+    let exporter = ClipExporter::new().unwrap();
+    let mut peaks = Vec::new();
+    for i in 0..(60 * 60 * 60i64) {
+        let pts = i * 1_000_000 / 60;
+        let key = i % 60 == 0;
+        ring.push_video(make_video_pkt(pts, pts, 16_667, key, 512, key, None));
+        for (id, kind) in [
+            (1, AudioTrackKind::GameSystem),
+            (2, AudioTrackKind::Microphone),
+            (3, AudioTrackKind::VoiceChat),
+        ] {
+            ring.push_audio(make_aac_pkt(
+                id,
+                kind,
+                pts,
+                16_667,
+                vec![0x21; 32],
+                Some(Bytes::from_static(&[0x11, 0x90])),
+            ));
+        }
+        if (i + 1) % 3600 == 0 {
+            let job = exporter
+                .export_async(
+                    ring.snapshot(None).unwrap(),
+                    out.path().join(format!("{i}.mp4")),
+                )
+                .unwrap();
+            let report = job
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert!(report.metadata.duration_secs >= 29.9);
+            peaks.push(ring.retained_bytes());
+        }
+    }
+    assert_eq!(peaks.len(), 60);
+    assert_eq!(peaks.iter().max(), peaks.iter().min());
+    println!(
+        "60 saves; retained bytes at minute boundaries: {}",
+        peaks[0]
+    );
+    for pass in 0..5 {
+        let start = Instant::now();
+        for _ in 0..1_000_000 {
+            black_box(ring.stats().retained_bytes);
+        }
+        let full = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..1_000_000 {
+            black_box(ring.retained_bytes());
+        }
+        println!(
+            "round {pass}: full stats {full:?}, occupancy only {:?}",
+            start.elapsed()
+        );
+    }
 }
 
 fn build_multi_track_test_snapshot() -> crate::ClipSnapshot {

@@ -34,6 +34,7 @@ pub struct ExportReport {
     pub metadata: ClipMetadata,
     /// Wall-clock duration spent muxing and flushing the file.
     pub elapsed: Duration,
+    pub low_disk: bool,
 }
 
 /// Wire message accepted by the background `cliprs-muxer` worker thread.
@@ -202,6 +203,10 @@ fn run_muxer_loop(rx: Receiver<ExportJob>) {
                 output_path: output_path.clone(),
                 mux_stats,
                 metadata,
+                low_disk: output_path
+                    .parent()
+                    .and_then(cliprs_common::storage::available)
+                    .is_some_and(|b| b < cliprs_common::storage::LOW_SPACE),
                 elapsed,
             }
         });

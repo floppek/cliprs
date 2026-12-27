@@ -102,7 +102,61 @@ pub enum LibraryAction {
     Refresh,
 }
 
+// Cache the probe only, never paths, tags or mutable UI state. An unreadable or
+// obsolete entry is a cache miss. Nanosecond timestamps invalidate same-second edits.
+fn modified_stamp(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+fn index_clip(
+    path: &Path,
+    meta: &fs::Metadata,
+    cache: &Path,
+) -> cliprs_common::Result<LibraryClip> {
+    let stamp = modified_stamp(meta);
+    let key = thumbnail_cache_key(path, meta.len(), stamp.unwrap_or_default());
+    let record = cache.join(format!("{key}.probe-v1.json"));
+    let cached = stamp
+        .and_then(|_| fs::read(&record).ok())
+        .and_then(|bytes| serde_json::from_slice::<ClipProbe>(&bytes).ok())
+        .filter(|probe| probe.size_bytes == meta.len());
+    let probe = if let Some(hit) = cached {
+        hit
+    } else {
+        let fresh = probe_clip(path)?;
+        if stamp.is_some() && fresh.size_bytes == meta.len() {
+            if let Ok(bytes) = serde_json::to_vec(&fresh) {
+                let _ = fs::create_dir_all(cache);
+                let _ = fs::write(record, bytes);
+            }
+        }
+        fresh
+    };
+    let mut metadata = probe.to_clip_metadata(path, infer_game_tag_from_filename(path));
+    let thumbnail_path = cache.join(format!("{key}.png"));
+    if thumbnail_path.is_file() {
+        metadata.thumbnail_path = Some(thumbnail_path.clone());
+    }
+    Ok(LibraryClip {
+        metadata,
+        probe,
+        cache_key: key,
+        thumbnail_path,
+        thumbnail_state: ThumbnailState::Pending,
+    })
+}
+
 enum ScanMessage {
+    Saved {
+        generation: u64,
+        clip: Box<LibraryClip>,
+    },
     Started {
         generation: u64,
     },
@@ -240,11 +294,8 @@ impl ClipLibrary {
         let new_tag = infer_game_tag_from_filename(new_path);
         let mtime_secs = fs::metadata(new_path)
             .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
+            .and_then(|m| modified_stamp(&m))
+            .unwrap_or_default();
         let mut updated: Option<LibraryClip> = None;
         let mut key_moves: Vec<(String, String)> = Vec::new();
 
@@ -283,9 +334,14 @@ impl ClipLibrary {
                 if let Some(tex) = self.textures.remove(&old_key) {
                     self.textures.insert(new_key.clone(), tex);
                 }
-                if self.requested_thumbs.remove(&old_key) {
-                    self.requested_thumbs.insert(new_key);
-                }
+                // The worker still reports the old key. Allow a fresh request after rename.
+                self.requested_thumbs.remove(&old_key);
+                let _ = fs::rename(
+                    self.thumb_cache_dir
+                        .join(format!("{old_key}.probe-v1.json")),
+                    self.thumb_cache_dir
+                        .join(format!("{new_key}.probe-v1.json")),
+                );
             }
         }
 
@@ -345,6 +401,7 @@ impl ClipLibrary {
             if !still_referenced {
                 self.textures.remove(&key);
                 self.requested_thumbs.remove(&key);
+                let _ = fs::remove_file(self.thumb_cache_dir.join(format!("{key}.probe-v1.json")));
             }
         }
 
@@ -366,7 +423,33 @@ impl ClipLibrary {
         self.prune_selected_tag();
     }
 
-    /// Trigger a non-blocking background directory scan of `output_dir`.
+    /// Index a newly exported replay without walking the clips directory.
+    pub fn index_saved(&mut self, path: PathBuf, output_dir: &Path, ctx: Context) {
+        if path.parent() != Some(output_dir) {
+            return;
+        }
+        let generation = self.active_generation;
+        let tx = self.scan_tx.clone();
+        let cache = self.thumb_cache_dir.clone();
+        let _ = thread::Builder::new()
+            .name("cliprs-index-save".into())
+            .spawn(move || {
+                match fs::metadata(&path)
+                    .map_err(cliprs_common::ClipError::from)
+                    .and_then(|meta| index_clip(&path, &meta, &cache))
+                {
+                    Ok(clip) => {
+                        let _ = tx.send(ScanMessage::Saved {
+                            generation,
+                            clip: Box::new(clip),
+                        });
+                    }
+                    Err(err) => tracing::warn!(%err,"Could not index saved clip"),
+                }
+                ctx.request_repaint();
+            });
+    }
+
     pub fn request_scan(&mut self, output_dir: PathBuf, ctx: Context) {
         let next_gen = self.scan_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_generation = next_gen;
@@ -409,45 +492,29 @@ impl ClipLibrary {
                     }
                 };
 
-                let mut mp4_paths: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|entry| entry.path()))
-                    .filter(|p| is_indexable_mp4(p))
+                let mut files: Vec<_> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        if !indexable_name(&path) {
+                            return None;
+                        }
+                        let meta = entry.metadata().ok()?;
+                        meta.is_file().then_some((path, meta))
+                    })
                     .collect();
-
-                // Probe newest files first so fresh clips appear immediately in the grid.
-                mp4_paths.sort_by(|a, b| {
-                    let ma = fs::metadata(a).and_then(|m| m.modified()).ok();
-                    let mb = fs::metadata(b).and_then(|m| m.modified()).ok();
-                    mb.cmp(&ma).then_with(|| b.cmp(a))
+                files.sort_unstable_by(|(a, ma), (b, mb)| {
+                    mb.modified()
+                        .ok()
+                        .cmp(&ma.modified().ok())
+                        .then_with(|| b.cmp(a))
                 });
-
-                for path in mp4_paths {
+                for (path, meta) in files {
                     if latest_gen.load(Ordering::Acquire) != next_gen {
                         return;
                     }
-                    match probe_clip(&path) {
-                        Ok(probe) => {
-                            let tag = infer_game_tag_from_filename(&path);
-                            let mut metadata = probe.to_clip_metadata(&path, tag);
-                            let mtime_secs = fs::metadata(&path)
-                                .ok()
-                                .and_then(|m| m.modified().ok())
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let cache_key =
-                                thumbnail_cache_key(&path, probe.size_bytes, mtime_secs);
-                            let thumb_path = thumb_cache_dir.join(format!("{cache_key}.png"));
-                            if thumb_path.is_file() {
-                                metadata.thumbnail_path = Some(thumb_path.clone());
-                            }
-                            let clip = LibraryClip {
-                                metadata,
-                                probe,
-                                cache_key,
-                                thumbnail_path: thumb_path,
-                                thumbnail_state: ThumbnailState::Pending,
-                            };
+                    match index_clip(&path, &meta, &thumb_cache_dir) {
+                        Ok(clip) => {
                             if scan_tx
                                 .send(ScanMessage::ClipFound {
                                     generation: next_gen,
@@ -481,10 +548,21 @@ impl ClipLibrary {
     pub fn poll_background(&mut self, ctx: &Context) {
         while let Ok(msg) = self.scan_rx.try_recv() {
             match msg {
+                ScanMessage::Saved { generation, clip } => {
+                    if generation != self.active_generation || !clip.metadata.path.is_file() {
+                        continue;
+                    }
+                    self.clips.retain(|c| c.metadata.path != clip.metadata.path);
+                    self.clips.push(*clip.clone());
+                    if self.is_scanning {
+                        self.pending_scan_clips
+                            .retain(|c| c.metadata.path != clip.metadata.path);
+                        self.pending_scan_clips.push(*clip);
+                    }
+                }
                 ScanMessage::Started { generation } => {
                     if generation == self.active_generation {
                         self.stream_during_scan = self.clips.is_empty();
-                        self.pending_scan_clips.clear();
                     }
                 }
                 ScanMessage::ClipFound {
@@ -496,8 +574,6 @@ impl ClipLibrary {
                     }
                     if self.textures.contains_key(&clip.cache_key) {
                         clip.thumbnail_state = ThumbnailState::Ready;
-                    } else {
-                        self.enqueue_thumbnail(&clip, ctx);
                     }
                     if self.stream_during_scan {
                         self.pending_scan_clips.push(*clip.clone());
@@ -512,6 +588,9 @@ impl ClipLibrary {
                     }
                     self.is_scanning = false;
                     self.last_scan_error = error;
+                    let mut seen = HashSet::new();
+                    self.pending_scan_clips
+                        .retain(|c| seen.insert(c.metadata.path.clone()));
                     self.clips = std::mem::take(&mut self.pending_scan_clips);
 
                     // Drop orphaned textures for deleted/replaced clips to keep RAM lean.
@@ -595,8 +674,10 @@ impl ClipLibrary {
         }
     }
 
-    fn enqueue_thumbnail(&mut self, clip: &LibraryClip, ctx: &Context) {
-        if self.requested_thumbs.contains(&clip.cache_key)
+    fn enqueue_thumbnail(&mut self, idx: usize, ctx: &Context) {
+        let clip = &self.clips[idx];
+        if clip.thumbnail_state == ThumbnailState::Failed
+            || self.requested_thumbs.contains(&clip.cache_key)
             || self.textures.contains_key(&clip.cache_key)
         {
             return;
@@ -724,6 +805,17 @@ impl ClipLibrary {
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing = Vec2::new(GRID_GAP, 0.0);
                                         for &clip_idx in row_indices {
+                                            let card = Rect::from_min_size(
+                                                ui.next_widget_position(),
+                                                Vec2::new(
+                                                    card_width,
+                                                    card_width / TARGET_THUMB_ASPECT
+                                                        + CARD_FOOTER_HEIGHT,
+                                                ),
+                                            );
+                                            if ui.is_rect_visible(card) {
+                                                self.enqueue_thumbnail(clip_idx, ui.ctx());
+                                            }
                                             let clip = &self.clips[clip_idx];
                                             let texture = self.textures.get(&clip.cache_key);
                                             if texture.is_some() {
@@ -1444,9 +1536,10 @@ pub fn default_thumbnail_cache_dir() -> PathBuf {
 
 /// Returns `true` when `path` is a normal visible `.mp4` or `.webm` clip file (ignoring hidden/temp `.part` files).
 pub fn is_indexable_mp4(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
+    path.is_file() && indexable_name(path)
+}
+
+fn indexable_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -1815,6 +1908,71 @@ mod tests {
             thumbnail_path: PathBuf::from("/tmp/thumb.png"),
             thumbnail_state: ThumbnailState::Pending,
         }
+    }
+
+    #[test]
+    fn probe_cache_requires_matching_file_and_survives_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.webm");
+        fs::write(&path, b"invalid").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let key = thumbnail_cache_key(&path, meta.len(), modified_stamp(&meta).unwrap());
+        let cache = dir.path().join(format!("{key}.probe-v1.json"));
+        let probe = mock_clip("clip.webm", None, 0, meta.len(), 3.0).probe;
+        fs::write(&cache, serde_json::to_vec(&probe).unwrap()).unwrap();
+        assert_eq!(index_clip(&path, &meta, dir.path()).unwrap().probe, probe);
+        fs::write(&cache, b"{broken").unwrap();
+        assert!(index_clip(&path, &meta, dir.path()).is_err());
+        fs::write(&cache, serde_json::to_vec(&probe).unwrap()).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(index_clip(&path, &fs::metadata(&path).unwrap(), dir.path()).is_err());
+    }
+
+    #[test]
+    fn saved_clip_during_scan_is_indexed_once_and_stale_results_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = ClipLibrary::new();
+        library.thumb_cache_dir = dir.path().to_owned();
+        library.active_generation = 2;
+        library.is_scanning = true;
+        let mut clip = mock_clip("clip.mp4", None, 0, 1, 1.0);
+        clip.metadata.path = dir.path().join("clip.mp4");
+        fs::write(&clip.metadata.path, [1]).unwrap();
+        let clip = Box::new(clip);
+        let ctx = Context::default();
+        library
+            .scan_tx
+            .send(ScanMessage::Saved {
+                generation: 1,
+                clip: clip.clone(),
+            })
+            .unwrap();
+        library.poll_background(&ctx);
+        assert!(library.clips.is_empty());
+        library
+            .scan_tx
+            .send(ScanMessage::Saved {
+                generation: 2,
+                clip: clip.clone(),
+            })
+            .unwrap();
+        library
+            .scan_tx
+            .send(ScanMessage::ClipFound {
+                generation: 2,
+                clip,
+            })
+            .unwrap();
+        library
+            .scan_tx
+            .send(ScanMessage::Finished {
+                generation: 2,
+                error: None,
+            })
+            .unwrap();
+        library.poll_background(&ctx);
+        assert_eq!(library.clip_count(), 1);
+        assert!(library.requested_thumbs.is_empty());
     }
 
     #[test]

@@ -1,5 +1,41 @@
 # cliprs Benchmarks
 
+## v0.3.7 development build · Windows x86-64
+
+The recording pipeline used to collect all buffer statistics, including a new list of active audio tracks, when it needed only the current byte count. The new path reads that count directly under the same read lock.
+
+| One million occupancy reads, median of five rounds | Time |
+| --- | ---: |
+| Previous path, `ring.stats().retained_bytes` | 162.55 ms |
+| New path, `ring.retained_bytes()` | 33.33 ms |
+
+This microbenchmark measures a single operation. It does not measure total recorder CPU usage. Both paths ran in the same optimized binary, with other build work on the machine.
+
+The test also fed one simulated hour of timestamped video at 60 FPS plus three synthetic audio tracks through a 30-second replay buffer. All 60 one-minute checkpoints exported successfully. Retained packet payload was 1,114,830 bytes at every checkpoint. The simulation runs faster than real time and measures ring payload, not total process memory or GPU load.
+
+```sh
+cargo test --release -p cliprs-buffer replay_workload_benchmark -- --ignored --nocapture
+```
+
+### Background daemon comparison
+
+| Windows release | CPU across logical processors | Mean private memory | Peak sampled private memory |
+| --- | ---: | ---: | ---: |
+| 0.3.6 | 0.49% | 83.48 MiB | 83.68 MiB |
+| 0.3.7 | 0.37% | 83.81 MiB | 83.82 MiB |
+
+Each build ran once with a 6-second warm-up and a 15-second sample, using a generated 320×180 pattern at 30 FPS, software encoding, synthetic audio, and a 5-second replay buffer. The tray and global shortcuts were disabled. CPU was lower in this run and memory was similar. This short synthetic comparison cannot predict live gameplay performance.
+
+```powershell
+./scripts/measure-background.ps1 -Executables 'dist/cliprs-v0.3.6-windows-x86_64.exe','target/release/cliprs.exe' -Seconds 15
+```
+
+### Local build storage
+
+After rebuilding the Windows test suite and running Clippy, `target/debug` occupied 2.29 GiB with zero incremental files. This is a snapshot of a recently cleaned workspace. An older accumulated cache is not a comparable baseline.
+
+## Previous releases
+
 Real measurements from the released **`cliprs v0.3.2`** single-file Windows binary (`19.33 MiB`, no bundled FFmpeg DLLs for MP4), plus an earlier macOS Apple Silicon baseline.
 
 ---

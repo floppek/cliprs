@@ -26,7 +26,45 @@ use parking_lot::Mutex;
 /// Keep the triggering binding with its own export, even when several saves overlap.
 pub(crate) struct PendingSave {
     pub rx: Receiver<Result<ExportReport>>,
+    pub info: SaveInfo,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SaveInfo {
     pub badge: String,
+    requested: u32,
+    memory_limited: bool,
+}
+
+impl SaveInfo {
+    pub fn warning(&self, actual: f64, low_disk: bool) -> Option<String> {
+        // Ignore small differences at frame/packet boundaries.
+        let short = actual + 0.25 < f64::from(self.requested);
+        let reason = match (short, self.memory_limited) {
+            (true, true) => "RAM cap reached",
+            (true, false) => "Buffer filling",
+            _ => "",
+        };
+        match (short, low_disk) {
+            (true, true) => Some(format!("{reason} · Low disk space")),
+            (true, false) => Some(format!("{reason} · {}s requested", self.requested)),
+            (false, true) => Some("Low disk space".into()),
+            _ => None,
+        }
+    }
+
+    pub fn notification(&self, report: &ExportReport) -> crate::overlay::OverlayNotification {
+        let mut n = crate::overlay::OverlayNotification::clip_saved(
+            report.metadata.game_tag.as_deref(),
+            report.metadata.duration_secs,
+            report.mux_stats.bytes_written,
+        )
+        .with_badge(&self.badge);
+        if let Some(reason) = self.warning(report.metadata.duration_secs, report.low_disk) {
+            n.title = format!("Saved · {reason}");
+        }
+        n
+    }
 }
 
 impl PendingSave {
@@ -354,7 +392,7 @@ impl RecordingPipeline {
     /// Push an encoded audio packet directly into the shared replay ring buffer.
     pub fn push_audio_packet(&self, packet: EncodedAudioPacket) -> PushOutcome {
         let outcome = self.ring_buffer.push_audio(packet);
-        let retained = self.ring_buffer.stats().retained_bytes;
+        let retained = self.ring_buffer.retained_bytes();
         let mut m = self.metrics.lock();
         m.audio_packets_encoded = m.audio_packets_encoded.saturating_add(1);
         if retained > m.peak_buffer_bytes {
@@ -479,7 +517,7 @@ impl RecordingPipeline {
             if let Some(reason) = &metrics.capture_fallback_reason {
                 return Err(ClipError::Capture(reason.clone()));
             }
-            if self.waiting_for_game() && self.ring_buffer.stats().retained_bytes == 0 {
+            if self.waiting_for_game() && self.ring_buffer.retained_bytes() == 0 {
                 return Err(ClipError::Capture(
                     "Waiting for a game. To record the desktop, select Clip everything in General."
                         .into(),
@@ -491,6 +529,20 @@ impl RecordingPipeline {
             .ring_buffer
             .snapshot_with_tag(duration_secs, game_tag)?;
         self.exporter.export_async(snapshot, output_path)
+    }
+
+    pub(crate) fn begin_save(
+        &self,
+        duration: Option<u32>,
+        badge: String,
+    ) -> Result<(PathBuf, PendingSave)> {
+        let info = SaveInfo {
+            badge,
+            requested: duration.unwrap_or(self.config.buffer.duration_secs),
+            memory_limited: self.ring_buffer.memory_limited(),
+        };
+        let (path, rx) = self.save_clip_to_output_dir(duration)?;
+        Ok((path, PendingSave { rx, info }))
     }
 
     /// Save the last `duration_secs` (or configured default window) to an auto-named `.mp4`
@@ -582,7 +634,7 @@ fn start_audio(
     let audio_metrics = Arc::clone(metrics);
     let callback = Arc::new(move |packet: EncodedAudioPacket| {
         audio_ring.push_audio(packet);
-        let retained = audio_ring.stats().retained_bytes;
+        let retained = audio_ring.retained_bytes();
         let mut m = audio_metrics.lock();
         m.audio_packets_encoded = m.audio_packets_encoded.saturating_add(1);
         if retained > m.peak_buffer_bytes {
@@ -831,7 +883,7 @@ fn ingest_video_packets(
         packet_count = packet_count.saturating_add(1);
     }
 
-    let retained_bytes = ring_buffer.stats().retained_bytes;
+    let retained_bytes = ring_buffer.retained_bytes();
     let mut m = metrics.lock();
     m.encoded_packets = m.encoded_packets.saturating_add(packet_count);
     m.keyframes_encoded = m.keyframes_encoded.saturating_add(keyframe_count);
@@ -845,6 +897,24 @@ mod tests {
     use super::*;
     use cliprs_common::{CaptureTarget, ResolutionPreset, VideoCodec};
     use tempfile::tempdir;
+
+    #[test]
+    fn warnings_distinguish_partial_saves_and_disk_pressure() {
+        let mut info = SaveInfo {
+            badge: "F8".into(),
+            requested: 60,
+            memory_limited: false,
+        };
+        assert_eq!(info.warning(59.95, false), None);
+        assert!(info
+            .warning(43.0, false)
+            .unwrap()
+            .contains("Buffer filling"));
+        info.memory_limited = true;
+        assert!(info.warning(43.0, false).unwrap().contains("RAM cap"));
+        assert_eq!(info.warning(60.0, true).unwrap(), "Low disk space");
+        assert!(info.warning(43.0, true).unwrap().contains("Low disk space"));
+    }
 
     #[test]
     fn game_mode_blocks_start_and_recovery_while_idle_and_respects_pause() {

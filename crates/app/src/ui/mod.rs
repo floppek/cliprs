@@ -21,7 +21,9 @@ use cliprs_common::{
     NestripAuthMode, NestripConfig, OverlayPosition, Result,
 };
 use cliprs_editor::{compress_for_target, CompressOptions, CompressReport};
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+#[cfg(test)]
+use crossbeam_channel::RecvTimeoutError;
+use crossbeam_channel::{bounded, Receiver, Sender};
 use egui::{
     Align, Align2, Area, Context, Event, Frame, IconData, Id, Key, Layout, Margin, Order, Pos2,
     Rect, RichText, Sense, Shadow, Stroke, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand,
@@ -60,9 +62,9 @@ use crate::ui::theme::{
     STATUS_LIVE_BORDER, STATUS_WARNING, STATUS_WARNING_BORDER, STATUS_WARNING_SOFT, TEXT_PRIMARY,
 };
 
-/// Always-alive background event dispatcher cadence while recording/saving.
+/// Poll in-flight exports frequently so notifications remain prompt.
 const BG_DISPATCH_INTERVAL: Duration = Duration::from_millis(20);
-/// Relaxed background dispatcher cadence while idle/waiting for a game (5× fewer timer wakeups).
+/// Watchdog cadence when no export is pending. Input channels wake immediately.
 const BG_IDLE_DISPATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// Idle repaint interval keeping background GUI CPU utilization near 0%.
 const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(1000);
@@ -132,7 +134,7 @@ enum BgCommand {
 /// Events emitted by `cliprs-bg-dispatch` to [`CliprsApp`] followed by `egui_ctx.request_repaint()`.
 #[derive(Debug)]
 enum BgUiEvent {
-    ClipSaved(ExportReport),
+    ClipSaved(ExportReport, Option<String>),
     ShowWindow,
     OpenLibrary,
     Quit,
@@ -411,6 +413,18 @@ impl CliprsApp {
             .map(HotkeyManager::shared_map)
             .unwrap_or_default();
 
+        let missing = shared_hotkeys.unavailable(&config.hotkeys);
+        if !missing.is_empty() && startup_toast.is_none() {
+            startup_toast = Some(Toast {
+                kind: ToastKind::Error,
+                message: format!(
+                    "Shortcut unavailable: {}. Rebind in Settings → Hotkeys.",
+                    missing.join(", ")
+                ),
+                created_at: Instant::now(),
+                duration: Duration::from_secs(8),
+            });
+        }
         let save_hotkey_display = resolve_save_hotkey_display(&shared_hotkeys, &config);
 
         // 4. Initialize system tray icon on the main thread (best-effort).
@@ -1354,7 +1368,7 @@ impl CliprsApp {
         // 1. Drain events emitted by the always-alive `cliprs-bg-dispatch` thread.
         while let Ok(ev) = self.bg_ui_rx.try_recv() {
             match ev {
-                BgUiEvent::ClipSaved(report) => {
+                BgUiEvent::ClipSaved(report, warning) => {
                     if self.config.overlay.enabled {
                         if self
                             .toast
@@ -1364,11 +1378,13 @@ impl CliprsApp {
                             self.toast = None;
                         }
                     } else {
-                        let name = report
-                            .output_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| report.output_path.display().to_string());
+                        let name = warning.unwrap_or_else(|| {
+                            report
+                                .output_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| report.output_path.display().to_string())
+                        });
                         self.show_toast(
                             ToastKind::Success,
                             format!(
@@ -1378,8 +1394,11 @@ impl CliprsApp {
                             ),
                         );
                     }
-                    self.library
-                        .request_scan(self.config.output_dir.clone(), ctx.clone());
+                    self.library.index_saved(
+                        report.output_path,
+                        &self.config.output_dir,
+                        ctx.clone(),
+                    );
                     force_tray_refresh = true;
                 }
                 BgUiEvent::ShowWindow => {
@@ -1886,9 +1905,7 @@ impl CliprsApp {
             self.config.buffer.max_memory_mb
         );
         if let Some(s) = stats {
-            let drops = s
-                .queue_drops
-                .map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+            let drops = queue_drop_label(s);
             let fps = if s.is_running { s.capture_fps } else { 0.0 };
             details.push_str(&format!("\nCapture: {} · {:.1} FPS (target {})\nQueue drops: {}\nEncoder: {} · {}\nReplay: {:.1}s / {}s",
                 s.capture_backend, fps, self.config.capture.fps, drops, s.encoder_backend, self.config.encoder.codec.display_label(),
@@ -1916,6 +1933,14 @@ impl CliprsApp {
             Some(header::Action::Switch(tab)) => self.set_active_tab(tab),
             Some(header::Action::Save) => self.trigger_save_clip(),
             Some(header::Action::Toggle) => self.toggle_recording(),
+            Some(header::Action::CopyDiagnostics) => {
+                match copy_text_to_clipboard(&diagnostics(stats, &self.config)) {
+                    Ok(()) => self.show_toast(ToastKind::Success, "Recording diagnostics copied"),
+                    Err(e) => {
+                        self.show_toast(ToastKind::Error, format!("Clipboard unavailable: {e}"))
+                    }
+                }
+            }
             None => {}
         }
     }
@@ -2247,6 +2272,10 @@ impl eframe::App for CliprsApp {
                         self.handle_editor_events(events, &ctx);
                     }
                     ActiveTab::Settings => {
+                        if !was_recording_hotkey {
+                            self.settings.unavailable_keys =
+                                self.shared_hotkeys.unavailable(&self.config.hotkeys);
+                        }
                         let actions = self.settings.show(
                             ui,
                             &self.config,
@@ -2545,6 +2574,64 @@ fn resolve_audio_status_label(
     (format!("Audio: {unmuted_count} {word}"), false)
 }
 
+fn queue_drop_label(s: &PipelineStats) -> String {
+    let Some(n) = s.queue_drops else {
+        return "unavailable".into();
+    };
+    let total = s.captured_frames.saturating_add(n);
+    if total == 0 {
+        return "0".into();
+    }
+    format!("{n} ({:.2}%)", 100.0 * n as f64 / total as f64)
+}
+
+/// Only copy known labels and typed metrics. The on-screen panel also has the
+/// window title and is intentionally never used as clipboard input.
+fn diagnostics(stats: Option<&PipelineStats>, config: &AppConfig) -> String {
+    let mut report = format!(
+        "cliprs {} · {} {}\n{} · {} FPS target · {}s buffer · {} MiB limit\n{}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        config.encoder.codec.display_label(),
+        config.capture.fps,
+        config.retention_secs(),
+        config.buffer.max_memory_mb,
+        format_audio_status_tooltip(stats, &config.audio)
+    );
+    let Some(s) = stats else {
+        report.push_str("\nPipeline unavailable");
+        return report;
+    };
+    let capture = match s.capture_backend.as_str() {
+        "wgc-d3d11" => "Windows Graphics Capture",
+        "dxgi-desktop-duplication" => "DXGI",
+        "macos-screencapturekit" => "ScreenCaptureKit",
+        "macos-avfoundation" => "AVFoundation",
+        "test-pattern" => "Test pattern",
+        _ => "Unknown",
+    };
+    let encoder = match s.encoder_backend.rsplit('-').next() {
+        Some("nvenc") => "NVENC",
+        Some("amf") => "AMF",
+        Some("quicksync" | "qsv") => "Quick Sync",
+        Some("videotoolbox") => "VideoToolbox",
+        _ if s.encoder_is_hardware => "Hardware",
+        _ if s.encoder_backend.is_empty() => "Unavailable",
+        _ => "Software",
+    };
+    let state = if s.waiting_for_game {
+        "waiting"
+    } else if s.is_running {
+        "running"
+    } else {
+        "stopped"
+    };
+    report.push_str(&format!("\n{state} · {capture} · {encoder}\nMeasured FPS: {:.1}\nCapture queue drops: {}\nBuffered: {:.1}s · {} bytes\nActive tracks: {} · Capture fallback: {} · Error: {}",
+        if s.is_running {s.capture_fps}else{0.0},queue_drop_label(s),s.buffer.buffered_duration_us as f64/1e6,s.buffer.retained_bytes,s.active_audio_tracks.len(),s.capture_fallback_reason.is_some(),s.last_error.is_some()));
+    report
+}
+
 fn format_audio_status_tooltip(stats: Option<&PipelineStats>, audio_cfg: &AudioConfig) -> String {
     let track_state = |kind: AudioTrackKind, cfg: &cliprs_common::AudioTrackSettings| -> String {
         let name = match kind {
@@ -2710,6 +2797,8 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
     let mut pending_saves: Vec<PendingSave> = Vec::new();
     let mut last_recovery_attempt: Option<Instant> = None;
 
+    let hotkey_rx = global_hotkey::GlobalHotKeyEvent::receiver();
+    let mut tray_rx = ctx.tray_rx.clone().unwrap_or_else(crossbeam_channel::never);
     while !ctx.stop_flag.load(Ordering::Acquire) {
         // 1. Poll active PendingSave exports first so finished MP4s chime & notify immediately.
         poll_bg_pending_saves(&ctx, &mut pending_saves);
@@ -2755,26 +2844,26 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
         // 6. Auto-recover if capture stopped unexpectedly while user did not pause.
         maybe_bg_recover_pipeline(&ctx, &mut last_recovery_attempt);
 
-        // Wait 20ms while actively recording/saving, or 100ms while idle (wakes immediately on cmd_rx).
-        let wait = if pending_saves.is_empty()
-            && !ctx
-                .pipeline
-                .lock()
-                .as_ref()
-                .is_some_and(RecordingPipeline::is_running)
-        {
+        let wait = if pending_saves.is_empty() {
             BG_IDLE_DISPATCH_INTERVAL
         } else {
             BG_DISPATCH_INTERVAL
         };
-        match ctx.cmd_rx.recv_timeout(wait) {
-            Ok(cmd) => {
-                if !ctx.stop_flag.load(Ordering::Acquire) {
-                    handle_bg_command(&ctx, cmd, &mut pending_saves, &mut last_recovery_attempt);
+        crossbeam_channel::select! {
+            recv(ctx.cmd_rx) -> msg => match msg {
+                Ok(cmd) if !ctx.stop_flag.load(Ordering::Acquire)=>handle_bg_command(&ctx,cmd,&mut pending_saves,&mut last_recovery_attempt),
+                _=>break,
+            },
+            recv(hotkey_rx) -> msg => if let Ok(event)=msg {
+                if let Some(action)=ctx.shared_hotkeys.resolve_event(event.id(),event.state(),&mut debouncer,Instant::now()){
+                    handle_bg_hotkey_action(&ctx,action,&mut pending_saves,&mut last_recovery_attempt);
                 }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            },
+            recv(tray_rx) -> msg => match msg {
+                Ok(cmd)=> handle_bg_tray_command(&ctx,cmd,&mut pending_saves,&mut last_recovery_attempt),
+                Err(_)=>tray_rx=crossbeam_channel::never(),
+            },
+            default(wait)=>{}
         }
     }
 
@@ -2881,7 +2970,7 @@ fn dispatch_bg_save_clip(
         let guard = ctx.pipeline.lock();
         guard
             .as_ref()
-            .map(|pipeline| pipeline.save_clip_to_output_dir(duration))
+            .map(|pipeline| pipeline.begin_save(duration, badge))
     };
 
     match save_result {
@@ -2892,9 +2981,9 @@ fn dispatch_bg_save_clip(
             ));
             ctx.egui_ctx.request_repaint();
         }
-        Some(Ok((path, rx))) => {
+        Some(Ok((path, save))) => {
             tracing::info!(path = %path.display(), "triggered async replay clip save");
-            pending_saves.push(PendingSave { rx, badge });
+            pending_saves.push(save);
             let _ = ctx.ui_tx.try_send(BgUiEvent::Toast(
                 ToastKind::Info,
                 "Saving replay clip…".to_string(),
@@ -2924,14 +3013,14 @@ fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
     let mut completed = Vec::new();
     pending_saves.retain(|save| match save.rx.try_recv() {
         Ok(res) => {
-            completed.push((res, save.badge.clone()));
+            completed.push((res, save.info.clone()));
             false
         }
         Err(crossbeam_channel::TryRecvError::Empty) => true,
         Err(crossbeam_channel::TryRecvError::Disconnected) => false,
     });
 
-    for (result, badge) in completed {
+    for (result, info) in completed {
         let cfg = ctx.config.lock().clone();
         match result {
             Ok(report) => {
@@ -2948,12 +3037,7 @@ fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
                 }
                 // 2. Immediately fire desktop HUD / Notification Center banner.
                 if cfg.overlay.enabled {
-                    let notif = OverlayNotification::clip_saved(
-                        report.metadata.game_tag.as_deref(),
-                        report.metadata.duration_secs,
-                        report.mux_stats.bytes_written,
-                    )
-                    .with_badge(&badge);
+                    let notif = info.notification(&report);
                     show_desktop_overlay(notif.clone(), &cfg.overlay);
                     let _ = ctx.ui_tx.try_send(BgUiEvent::ShowInAppOverlay(notif));
                 }
@@ -2968,7 +3052,8 @@ fn poll_bg_pending_saves(ctx: &BgDispatchContext, pending_saves: &mut Vec<Pendin
                     maybe_spawn_bg_auto_upload(ctx, report.output_path.clone(), &cfg);
                 }
                 // 5. Notify GUI thread to refresh Library and request repaint.
-                let _ = ctx.ui_tx.try_send(BgUiEvent::ClipSaved(report));
+                let warning = info.warning(report.metadata.duration_secs, report.low_disk);
+                let _ = ctx.ui_tx.try_send(BgUiEvent::ClipSaved(report, warning));
                 ctx.egui_ctx.request_repaint();
             }
             Err(err) => {
@@ -3453,6 +3538,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostics_exclude_untrusted_source_and_device_strings() {
+        let secret = "private-name-token";
+        let cfg = AppConfig {
+            output_dir: secret.into(),
+            ..Default::default()
+        };
+        let stats = PipelineStats {
+            current_target_name: Some(secret.into()),
+            capture_backend: secret.into(),
+            encoder_backend: secret.into(),
+            capture_fallback_reason: Some(secret.into()),
+            last_error: Some(secret.into()),
+            queue_drops: Some(2),
+            captured_frames: 98,
+            ..Default::default()
+        };
+        let report = diagnostics(Some(&stats), &cfg);
+        assert!(!report.contains(secret));
+        assert!(report.contains("2 (2.00%)"));
+        assert!(report.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
     fn undo_and_modified_clips_are_safe() {
         let dir = tempdir().unwrap();
         let clip = dir.path().join("test.mp4");
@@ -3776,7 +3884,7 @@ mod tests {
                 Ok(BgUiEvent::ShowInAppOverlay(notif)) if notif.kind == OverlayKind::ClipSaved => {
                     saw_clip_saved_overlay = true;
                 }
-                Ok(BgUiEvent::ClipSaved(report)) => {
+                Ok(BgUiEvent::ClipSaved(report, _)) => {
                     saved_report = Some(report);
                 }
                 Ok(_) => {}

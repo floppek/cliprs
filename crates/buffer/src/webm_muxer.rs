@@ -81,6 +81,7 @@ pub fn write_webm_to_file(snapshot: &ClipSnapshot, output_path: &Path) -> Result
             "cannot mux WebM clip with zero video packets".to_string(),
         ));
     }
+    cliprs_common::storage::check_export(output_path, snapshot.total_payload_bytes() as u64)?;
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;

@@ -2,6 +2,18 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.7] - 2026-12-27
+
+### New
+- **Disk space checks** — Settings → Storage shows available space and warns below 1 GiB. Clip saves, trims, and compressed exports check the destination before writing.
+- **Shortcut warnings** — if a global shortcut is unavailable at startup, open Settings → Hotkeys and choose **Rebind**.
+- **Copy diagnostics** — click the recording timer or status dot to copy a report for bug reports. It includes capture and encoder details, FPS, queue drops, audio status, and memory use. Game titles, paths, credentials, and raw errors stay out of the report.
+
+### Improved
+- **Faster library updates** — saving a replay indexes just the new file. Refresh reuses cached metadata for unchanged clips, and thumbnail work starts with visible cards.
+- **Short replay warnings** — save notifications explain when the buffer is still filling or the RAM cap has shortened the available history.
+- **Background performance** — the GUI dispatcher wakes on input, the Windows tray daemon waits for system messages, and packet processing avoids building a full statistics report for each memory check.
+
 ## [0.3.6] - 2026-12-26
 
 ### New

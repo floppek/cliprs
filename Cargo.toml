@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -111,6 +111,12 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Keep local builds small. Override with CARGO_PROFILE_DEV_DEBUG=2 or
+# CARGO_INCREMENTAL=1 when debugging or iterating on a large change.
+[profile.dev]
+debug = 0
+incremental = false
 
 [profile.release]
 lto = "thin"

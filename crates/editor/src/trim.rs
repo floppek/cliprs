@@ -299,6 +299,7 @@ pub fn trim_clip_precise(input: &Path, output: &Path, options: &TrimOptions) -> 
         return trim_clip_lossless(input, output, options);
     }
 
+    check_trim_space(output, demuxed.file_size, demuxed.duration_secs, options)?;
     trim_precise_reencode(input, output, &demuxed, options, started)
 }
 
@@ -645,6 +646,12 @@ fn trim_precise_reencode(
     })
 }
 
+fn check_trim_space(output: &Path, size: u64, duration: f64, options: &TrimOptions) -> Result<()> {
+    let fraction =
+        ((options.end_secs.min(duration) - options.start_secs) / duration).clamp(0.0, 1.0);
+    cliprs_common::storage::check_export(output, (size as f64 * fraction) as u64)
+}
+
 fn trim_webm_ffmpeg(
     input: &Path,
     output: &Path,
@@ -662,6 +669,7 @@ fn trim_webm_ffmpeg(
             options.start_secs, probe.duration_secs
         )));
     }
+    check_trim_space(output, probe.size_bytes, probe.duration_secs, options)?;
     let clipped_end = options.end_secs.min(probe.duration_secs);
     let duration = (clipped_end - options.start_secs).max(0.05);
 

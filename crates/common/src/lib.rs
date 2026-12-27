@@ -6,6 +6,7 @@ pub mod ffmpeg;
 pub mod frame;
 pub mod media;
 pub mod metadata;
+pub mod storage;
 pub mod traits;
 #[cfg(target_os = "windows")]
 pub mod win_error;

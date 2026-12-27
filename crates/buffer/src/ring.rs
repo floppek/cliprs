@@ -222,6 +222,7 @@ struct RingState {
     last_video_dts_us: Option<i64>,
     last_video_duration_us: u64,
     latest_video_codec_config: Option<Bytes>,
+    memory_limited: bool,
     evicted_gops: u64,
     evicted_audio_packets: u64,
     dropped_pre_keyframe: u64,
@@ -309,6 +310,7 @@ impl RingState {
                 let next_start = i128::from(self.gops[1].start_pts_us);
                 if latest_end - next_start >= target_span {
                     self.evict_oldest_gop();
+                    self.memory_limited = false;
                 } else {
                     break;
                 }
@@ -332,6 +334,7 @@ impl RingState {
     fn enforce_memory_cap(&mut self, max_memory_bytes: usize) {
         // First evict oldest complete GOPs (and audio older than the new earliest IDR).
         while self.retained_bytes() > max_memory_bytes && self.gops.len() > 1 {
+            self.memory_limited = true;
             if !self.evict_oldest_gop() {
                 break;
             }
@@ -760,6 +763,16 @@ impl ReplayRingBuffer {
         })
     }
 
+    /// Read occupancy without allocating a list of active audio tracks on each packet.
+    pub fn retained_bytes(&self) -> usize {
+        self.state.read().retained_bytes()
+    }
+
+    /// The oldest available video was last advanced by the byte limit, not the timer.
+    pub fn memory_limited(&self) -> bool {
+        self.state.read().memory_limited
+    }
+
     /// Return current occupancy and diagnostic counters.
     pub fn stats(&self) -> BufferStats {
         let state = self.state.read();
@@ -789,6 +802,7 @@ impl ReplayRingBuffer {
     pub fn clear(&self) {
         let mut state = self.state.write();
         state.gops.clear();
+        state.memory_limited = false;
         state.audio_tracks.clear();
         state.video_packets = 0;
         state.video_bytes = 0;

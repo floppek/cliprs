@@ -867,6 +867,15 @@ pub fn hotkey_badge(ui: &mut Ui, text: &str) -> Response {
 const ACTIVE_HOTKEY_RECORDER_KEY: &str = "cliprs_active_hotkey_recorder_id";
 const ACTIVE_HOTKEY_MANUAL_EDIT_KEY: &str = "cliprs_active_hotkey_manual_edit";
 
+pub(crate) fn start_rebind(ctx: &Context, id: Id) {
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<Id>>(active_hotkey_recorder_key(), Some(id));
+        d.insert_temp::<Option<(Id, String)>>(active_hotkey_manual_edit_key(), None);
+    });
+    ctx.memory_mut(|m| m.request_focus(id));
+    ctx.request_repaint();
+}
+
 fn active_hotkey_recorder_key() -> Id {
     Id::unique(ACTIVE_HOTKEY_RECORDER_KEY)
 }
