@@ -186,7 +186,7 @@ pub fn build_cf_dib_bgra_payload(width: u32, height: u32, rgba: &[u8]) -> Result
         let src_y = height as usize - 1 - dst_y;
         let row_start = src_y * row_bytes;
         let src_row = &rgba[row_start..row_start + row_bytes];
-        for px in src_row.chunks_exact(4) {
+        for px in src_row.as_chunks::<4>().0 {
             out.push(px[2]); // B
             out.push(px[1]); // G
             out.push(px[0]); // R

@@ -281,6 +281,7 @@ fn download_and_apply_asset(
     {
         let _ = magic;
         let _ = magic_len;
+        let _ = tag;
         if let Err(err) = fs::rename(&part_path, &dest_path) {
             let _ = fs::remove_file(&part_path);
             return UpdateCheckState::Error(format!("Failed saving installer: {err}"));

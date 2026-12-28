@@ -602,9 +602,12 @@ pub fn container_label_for_path(path: &Path) -> Option<String> {
 pub fn redact_private_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let redacted = redact_usernames_in_text(&raw);
-    let file_name = path
-        .file_name()
-        .map(|n| redact_usernames_in_text(&n.to_string_lossy()))
+    // Split on both POSIX and Windows separators so Windows paths are also redacted on macOS/Linux.
+    let file_name = raw
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .map(redact_usernames_in_text)
         .filter(|s| !s.is_empty());
     match file_name {
         Some(name) => format!("[redacted folder]/{name}"),
