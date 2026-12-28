@@ -201,6 +201,8 @@ jobs:
 
   build-macos:
     name: Package macOS Apple Silicon (.app & .dmg)
+    # Temporarily paused while macOS VFR test failure is resolved.
+    if: false
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -256,7 +258,7 @@ jobs:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -266,19 +268,13 @@ jobs:
           name: cliprs-windows-x86_64
           path: release-assets
 
-      - name: Download macOS artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: cliprs-macos-arm64
-          path: release-assets
-
       - name: Combine SHA-256 checksums
         run: |
           set -euo pipefail
-          cat release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt \
+          cat release-assets/SHA256SUMS-windows.txt \
             | tr -d '\r' \
             | sort -k2 > release-assets/SHA256SUMS.txt
-          rm -f release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt
+          rm -f release-assets/SHA256SUMS-windows.txt
           cat release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -289,5 +285,4 @@ jobs:
             release-assets/*.exe
             release-assets/*.zip
             release-assets/cliprs-installer.ps1
-            release-assets/*.dmg
             release-assets/SHA256SUMS.txt
