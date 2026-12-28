@@ -91,6 +91,7 @@ pub struct ActiveClipJobs<'a> {
 #[derive(Debug, Clone)]
 pub enum LibraryAction {
     ToggleFavorite(PathBuf),
+    ShowClipInfo(Box<LibraryClip>),
     OpenInEditor(Box<LibraryClip>),
     CopyToClipboard(PathBuf),
     UploadToNestrip(Box<LibraryClip>),
@@ -100,6 +101,74 @@ pub enum LibraryAction {
     DeleteClip(PathBuf),
     OpenClipsFolder,
     Refresh,
+}
+
+/// Build a [`components::ClipInfoData`] snapshot reusing an indexed clip's cached probe metadata
+/// (avoiding unnecessary re-probing on unchanged files).
+pub fn build_clip_info(clip: &LibraryClip, is_favorite: bool) -> components::ClipInfoData {
+    let avg_bitrate_bps = if clip.probe.duration_secs.is_finite() && clip.probe.duration_secs > 0.05
+    {
+        Some(((clip.metadata.size_bytes as f64 * 8.0) / clip.probe.duration_secs).round() as u64)
+    } else {
+        None
+    };
+    let recorded_at_label = clip
+        .metadata
+        .created_at_utc
+        .with_timezone(&Local)
+        .format("%b %d, %Y %H:%M:%S")
+        .to_string();
+    let audio_tracks = clip
+        .probe
+        .audio_tracks
+        .iter()
+        .map(|t| components::ClipInfoAudioTrack {
+            index: t.track_id,
+            name: t.label.clone(),
+            codec: t.codec.as_str().to_ascii_uppercase(),
+            sample_rate_hz: (t.sample_rate > 0).then_some(t.sample_rate),
+            channels: (t.channels > 0).then_some(t.channels),
+            bitrate_bps: None,
+        })
+        .collect();
+    components::ClipInfoData {
+        filename: clip.metadata.filename.clone(),
+        game_name: clip.metadata.game_tag.clone(),
+        recorded_at_label,
+        duration_secs: (clip.probe.duration_secs.is_finite() && clip.probe.duration_secs > 0.0)
+            .then_some(clip.probe.duration_secs),
+        width: (clip.probe.width > 0).then_some(clip.probe.width),
+        height: (clip.probe.height > 0).then_some(clip.probe.height),
+        fps: (clip.probe.fps.is_finite() && clip.probe.fps > 0.0).then_some(clip.probe.fps),
+        video_codec: Some(clip.probe.video_codec.display_label().to_string()),
+        container: components::container_label_for_path(&clip.metadata.path),
+        average_bitrate_bps: avg_bitrate_bps,
+        file_size_bytes: clip.metadata.size_bytes,
+        file_path: clip.metadata.path.clone(),
+        is_favorite,
+        audio_tracks,
+    }
+}
+
+/// Enrich a [`components::ClipInfoData`] snapshot with detailed container/track probe results
+/// when available (e.g. from `cliprs_editor::probe_clip_details`).
+pub fn enrich_clip_info_with_details(
+    info: &mut components::ClipInfoData,
+    container: &str,
+    avg_bitrate_bps: Option<u64>,
+    audio_bitrates_bps: &[Option<u64>],
+) {
+    if !container.trim().is_empty() {
+        info.container = Some(container.trim().to_string());
+    }
+    if avg_bitrate_bps.is_some() {
+        info.average_bitrate_bps = avg_bitrate_bps;
+    }
+    for (track, br) in info.audio_tracks.iter_mut().zip(audio_bitrates_bps.iter()) {
+        if br.is_some() {
+            track.bitrate_bps = *br;
+        }
+    }
 }
 
 // Cache the probe only, never paths, tags or mutable UI state. An unreadable or
@@ -283,6 +352,42 @@ impl ClipLibrary {
     /// Returns `true` when a library modal dialog (delete or rename) is currently open.
     pub fn has_modal_open(&self) -> bool {
         self.pending_delete.is_some() || self.pending_rename.is_some()
+    }
+
+    /// Clear in-memory thumbnail textures and in-flight flags so missing or cleared thumbnails
+    /// regenerate automatically on the next visible frame.
+    pub fn invalidate_thumbnails(&mut self) {
+        self.textures.clear();
+        self.texture_lru.clear();
+        self.requested_thumbs.clear();
+        for clip in self
+            .clips
+            .iter_mut()
+            .chain(self.pending_scan_clips.iter_mut())
+        {
+            clip.thumbnail_state = ThumbnailState::Pending;
+            clip.metadata.thumbnail_path = None;
+        }
+    }
+
+    /// Reset thumbnail/probe state and trigger a fresh asynchronous directory scan.
+    pub fn rebuild_metadata(&mut self, output_dir: PathBuf, ctx: Context) {
+        self.invalidate_thumbnails();
+        self.request_scan(output_dir, ctx);
+    }
+
+    /// Count how many currently indexed (non-pending-trash) clips are marked as favorites.
+    pub fn favorite_count(&self, favorites: &BTreeSet<PathBuf>) -> usize {
+        self.clips
+            .iter()
+            .filter(|c| {
+                favorites.contains(&c.metadata.path)
+                    && self
+                        .pending_trash
+                        .iter()
+                        .all(|item| item.path != c.metadata.path)
+            })
+            .count()
     }
 
     /// Update an indexed clip in place after a safe on-disk rename, preserving its already-loaded
@@ -715,7 +820,7 @@ impl ClipLibrary {
 
         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-        if let Some(bar_action) = self.render_top_bar(ui) {
+        if let Some(bar_action) = self.render_top_bar(ui, favorites) {
             action = Some(bar_action);
         }
 
@@ -883,7 +988,8 @@ impl ClipLibrary {
 
         // 4. Delete Confirmation Modal
         if let Some((path, filename)) = self.pending_delete.clone() {
-            match components::confirm_delete_modal(ui.ctx(), &filename) {
+            let is_favorite = favorites.contains(&path);
+            match components::confirm_delete_modal_with_favorite(ui.ctx(), &filename, is_favorite) {
                 Some(true) => {
                     self.pending_delete = None;
                     action = Some(LibraryAction::DeleteClip(path));
@@ -915,8 +1021,13 @@ impl ClipLibrary {
         action
     }
 
-    fn render_top_bar(&mut self, ui: &mut Ui) -> Option<LibraryAction> {
+    fn render_top_bar(
+        &mut self,
+        ui: &mut Ui,
+        favorites: &BTreeSet<PathBuf>,
+    ) -> Option<LibraryAction> {
         let mut action = None;
+        let fav_count = self.favorite_count(favorites);
         Frame::NONE
             .inner_margin(Margin::symmetric(24, 0))
             .show(ui, |ui| {
@@ -928,7 +1039,7 @@ impl ClipLibrary {
                         if !self.clips.is_empty() {
                             ui.label(RichText::new("Clips").font(font_semibold(22.0)));
                             ui.add_space(SPACE_1);
-                            if ui.available_width() > 850.0 {
+                            if ui.available_width() > 900.0 {
                                 ui.label(text_secondary(format_library_stats(
                                     self.clips.len(),
                                     self.total_size_bytes(),
@@ -967,8 +1078,31 @@ impl ClipLibrary {
                                 self.focus_search_next_frame = false;
                                 return;
                             }
-                            ui.toggle_value(&mut self.favorites_only, "Favorites")
-                                .on_hover_text("Show favorite clips only");
+                            let fav_label = format_favorites_filter_label(fav_count);
+                            let fav_btn_text = if self.favorites_only {
+                                RichText::new(fav_label)
+                                    .font(font_medium(12.5))
+                                    .color(ACCENT)
+                            } else {
+                                RichText::new(fav_label)
+                                    .font(font_medium(12.5))
+                                    .color(TEXT_SECONDARY)
+                            };
+                            let fav_resp = ui
+                                .add(
+                                    egui::Button::new(fav_btn_text)
+                                        .selected(self.favorites_only)
+                                        .corner_radius(CORNER_CONTROL),
+                                )
+                                .on_hover_text(if self.favorites_only {
+                                    "Show all clips"
+                                } else {
+                                    "Show favorite clips only"
+                                })
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if fav_resp.clicked() {
+                                self.favorites_only = !self.favorites_only;
+                            }
                             let sorts =
                                 LibrarySort::ALL.map(|sort| (sort, sort.label().to_owned()));
                             let label = self.sort.label();
@@ -978,7 +1112,7 @@ impl ClipLibrary {
                                 &mut self.sort,
                                 label,
                                 &sorts,
-                                112.0,
+                                108.0,
                             );
                             let tags = available_game_tags(&self.clips);
                             if !tags.is_empty() {
@@ -995,10 +1129,10 @@ impl ClipLibrary {
                                     &mut self.selected_tag,
                                     &label,
                                     &games,
-                                    158.0,
+                                    148.0,
                                 );
                             }
-                            let width = ui.available_width().clamp(140.0, 280.0);
+                            let width = ui.available_width().clamp(120.0, 260.0);
                             let search = components::search_input(
                                 ui,
                                 &mut self.search_query,
@@ -1078,6 +1212,23 @@ fn render_empty_library_state(
 pub fn format_library_stats(clip_count: usize, total_bytes: u64) -> String {
     let word = if clip_count == 1 { "clip" } else { "clips" };
     format!("{clip_count} {word} · {}", format_bytes(total_bytes))
+}
+
+/// Format the Library favorites filter button label with live favorite count.
+pub fn format_favorites_filter_label(favorite_count: usize) -> String {
+    if favorite_count > 0 {
+        format!("Favorites ({favorite_count})")
+    } else {
+        "Favorites".to_string()
+    }
+}
+
+/// Fixed hit-target rectangle for the favorite star button in the top-right corner of a thumbnail.
+fn favorite_star_rect(thumb_rect: Rect) -> Rect {
+    Align2::RIGHT_TOP.anchor_size(
+        Pos2::new(thumb_rect.right() - SPACE_2, thumb_rect.top() + SPACE_2),
+        Vec2::splat(26.0),
+    )
 }
 
 fn render_scanning_library_state(ui: &mut Ui) {
@@ -1176,17 +1327,6 @@ fn render_clip_card(
             OVERLAY_PILL_BG,
         );
 
-        if favorite {
-            components::overlay_pill(
-                &thumb_painter,
-                Pos2::new(thumb_rect.right() - SPACE_2, thumb_rect.top() + SPACE_2),
-                Align2::RIGHT_TOP,
-                "Favorite",
-                font_medium(11.0),
-                super::theme::STATUS_WARNING,
-                OVERLAY_PILL_BG,
-            );
-        }
         // Top-left codec · resolution · fps pill (e.g. `AV1 · 1080p60`).
         if clip.probe.height > 0 {
             let fps = clip.probe.fps.round().clamp(1.0, 240.0) as u32;
@@ -1257,6 +1397,63 @@ fn render_clip_card(
             Stroke::new(1.5, ACCENT.gamma_multiply(hover_t)),
             StrokeKind::Inside,
         );
+    }
+
+    // Top-right favorite star toggle button: always visible (filled accent) for favorites,
+    // revealed smoothly on card hover for non-favorites. Clicking MUST NOT open the clip.
+    let star_rect = favorite_star_rect(thumb_rect);
+    let star_resp = ui
+        .interact(star_rect, card_id.with("fav_star"), Sense::click())
+        .on_hover_text(if favorite {
+            "Remove from favorites"
+        } else {
+            "Add to favorites"
+        })
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let star_hovered = !modal_open && star_resp.hovered();
+    let star_alpha = if favorite || star_hovered {
+        1.0
+    } else {
+        hover_t
+    };
+    let mut star_clicked = false;
+    if star_alpha > 0.01 {
+        let bg = if star_hovered {
+            OVERLAY_PILL_BG.lerp_to_gamma(Color32::from_rgb(38, 42, 46), 0.55)
+        } else {
+            OVERLAY_PILL_BG
+        };
+        let border_col = if favorite {
+            ACCENT.gamma_multiply(0.55)
+        } else {
+            super::theme::IMAGE_OUTLINE
+        };
+        ui.painter().rect(
+            star_rect,
+            CornerRadius::same(13),
+            bg.gamma_multiply(star_alpha),
+            Stroke::new(1.0, border_col.gamma_multiply(star_alpha)),
+            StrokeKind::Inside,
+        );
+        if favorite {
+            components::paint_star_filled(
+                ui.painter(),
+                star_rect.center(),
+                6.5,
+                ACCENT.gamma_multiply(star_alpha),
+            );
+        } else {
+            components::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(star_rect.center(), Vec2::splat(13.5)),
+                Icon::Star,
+                TEXT_PRIMARY.gamma_multiply(star_alpha),
+                1.6,
+            );
+        }
+    }
+    if !modal_open && star_resp.clicked() {
+        star_clicked = true;
     }
 
     let display_title = format_clip_title(clip);
@@ -1333,8 +1530,14 @@ fn render_clip_card(
         ui.painter()
             .circle_filled(menu_rect.center() + Vec2::new(offset, 0.0), 1.5, color);
     }
-    let mut outcome = None;
-    egui::Popup::menu(&more).width(188.0).show(|ui| {
+    let mut outcome = if star_clicked {
+        Some(CardOutcome::Action(LibraryAction::ToggleFavorite(
+            clip.metadata.path.clone(),
+        )))
+    } else {
+        None
+    };
+    egui::Popup::menu(&more).width(196.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         if ui
             .button(if favorite {
@@ -1347,6 +1550,12 @@ fn render_clip_card(
             outcome = Some(CardOutcome::Action(LibraryAction::ToggleFavorite(
                 clip.metadata.path.clone(),
             )));
+            ui.close();
+        }
+        if ui.button("Clip information").clicked() {
+            outcome = Some(CardOutcome::Action(LibraryAction::ShowClipInfo(Box::new(
+                clip.clone(),
+            ))));
             ui.close();
         }
         if ui.button("Copy clip").clicked() {
@@ -1407,7 +1616,7 @@ fn render_clip_card(
         }
     });
 
-    if !modal_open && !more.clicked() && (card_resp.clicked() || title_clicked) {
+    if !modal_open && !more.clicked() && !star_clicked && (card_resp.clicked() || title_clicked) {
         return Some(CardOutcome::Action(LibraryAction::OpenInEditor(Box::new(
             clip.clone(),
         ))));
@@ -2462,5 +2671,234 @@ mod tests {
         assert!(!map.contains_key("b"));
         assert!(map.contains_key("c"));
         assert!(map.contains_key("d"));
+    }
+
+    #[test]
+    fn clicking_thumbnail_star_toggles_favorite_without_opening_clip() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = Context::default();
+        apply_cliprs_theme(&ctx);
+        let clip = mock_clip("ace.mp4", Some("Valorant"), 1_700_000_100, 5_000_000, 12.0);
+        let card_w = 320.0;
+        let thumb_h = (card_w / TARGET_THUMB_ASPECT).round();
+        let thumb_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(card_w, thumb_h));
+        let star_pos = favorite_star_rect(thumb_rect).center();
+
+        for is_fav in [false, true] {
+            let render = |events| {
+                let mut outcome = None;
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        outcome =
+                            render_clip_card(ui, &clip, None, card_w, (None, None), is_fav, false);
+                    },
+                );
+                output.textures_delta.clear();
+                outcome
+            };
+            render(vec![]);
+            let press = |pressed| Event::PointerButton {
+                pos: star_pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            render(vec![Event::PointerMoved(star_pos), press(true)]);
+            let outcome = render(vec![press(false)]);
+            assert!(
+                matches!(
+                    outcome,
+                    Some(CardOutcome::Action(LibraryAction::ToggleFavorite(ref p)))
+                        if p == &clip.metadata.path
+                ),
+                "expected ToggleFavorite for is_fav={is_fav}, got {:?}",
+                outcome.as_ref().map(|o| match o {
+                    CardOutcome::Action(a) => format!("{a:?}"),
+                    CardOutcome::RequestRename(_, _) => "RequestRename".to_string(),
+                    CardOutcome::RequestDelete(_, _) => "RequestDelete".to_string(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn clip_menu_opens_clip_information_without_starting_playback() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = Context::default();
+        apply_cliprs_theme(&ctx);
+        let clip = mock_clip("info_test.mp4", Some("CS2"), 1_700_000_100, 8_000_000, 20.0);
+        let render = |events| {
+            let mut outcome = None;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    outcome = render_clip_card(ui, &clip, None, 320.0, (None, None), false, false);
+                },
+            );
+            output.textures_delta.clear();
+            (output.shapes, outcome)
+        };
+        let click = |pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            render(vec![Event::PointerMoved(pos), button(true)]);
+            render(vec![button(false)]).1
+        };
+        render(vec![]);
+        assert!(click(Pos2::new(305.0, 199.0)).is_none());
+        let (shapes, _) = render(vec![]);
+        let info_pos = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == "Clip information" => {
+                    Some(s.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Clip information action in clip menu");
+        assert!(matches!(
+            click(info_pos),
+            Some(CardOutcome::Action(LibraryAction::ShowClipInfo(ref c)))
+                if c.metadata.path == clip.metadata.path
+        ));
+    }
+
+    #[test]
+    fn favorites_count_filter_label_and_thumbnail_invalidation_work() {
+        assert_eq!(format_favorites_filter_label(0), "Favorites");
+        assert_eq!(format_favorites_filter_label(3), "Favorites (3)");
+
+        let mut library = ClipLibrary::new();
+        let c1 = mock_clip(
+            "2026-12-15_20-00-00_Valorant.mp4",
+            Some("Valorant"),
+            1_700_000_100,
+            1_000_000,
+            10.0,
+        );
+        let c2 = mock_clip(
+            "2026-12-15_21-00-00_CS2.mp4",
+            Some("CS2"),
+            1_700_000_200,
+            2_000_000,
+            20.0,
+        );
+        let p1 = c1.metadata.path.clone();
+        let p2 = c2.metadata.path.clone();
+        let mut favs = BTreeSet::new();
+        favs.insert(p1.clone());
+        favs.insert(PathBuf::from("/clips/missing_deleted.mp4"));
+
+        library.clips = vec![c1, c2];
+        library.clips[0].thumbnail_state = ThumbnailState::Failed;
+        library.clips[0].metadata.thumbnail_path = Some(PathBuf::from("/tmp/old.png"));
+        library
+            .requested_thumbs
+            .insert(library.clips[0].cache_key.clone());
+
+        assert_eq!(library.favorite_count(&favs), 1);
+
+        // Favorites filter combines cleanly with search/sort/tag
+        let filtered =
+            filter_and_sort_clips(&library.clips, "", Some("Valorant"), LibrarySort::Newest);
+        assert_eq!(filtered.len(), 1);
+        assert!(favs.contains(&library.clips[filtered[0]].metadata.path));
+        assert!(!favs.contains(&p2));
+
+        // Invalidating thumbnails resets Failed/Pending/path/in-flight state so cleared caches regenerate
+        library.invalidate_thumbnails();
+        assert_eq!(library.clips[0].thumbnail_state, ThumbnailState::Pending);
+        assert!(library.clips[0].metadata.thumbnail_path.is_none());
+        assert!(library.requested_thumbs.is_empty());
+
+        // build_clip_info reuses cached probe data and computes average bitrate
+        let info = build_clip_info(&library.clips[0], true);
+        assert_eq!(info.container.as_deref(), Some("MP4"));
+        assert_eq!(info.video_codec.as_deref(), Some("H.264"));
+        assert_eq!(info.average_bitrate_bps, Some(800_000));
+        assert!(info.is_favorite);
+        assert_eq!(info.game_name.as_deref(), Some("Valorant"));
+
+        let mut enriched = info.clone();
+        enrich_clip_info_with_details(&mut enriched, "MP4 (isom)", Some(950_000), &[]);
+        assert_eq!(enriched.container.as_deref(), Some("MP4 (isom)"));
+        assert_eq!(enriched.average_bitrate_bps, Some(950_000));
+    }
+
+    #[test]
+    fn library_renders_without_overflow_across_target_resolutions() {
+        let ctx = Context::default();
+        apply_cliprs_theme(&ctx);
+        let mut library = ClipLibrary::new();
+        let clips = vec![
+            mock_clip(
+                "2026-12-15_20-00-00_Valorant.mp4",
+                Some("Valorant"),
+                1_700_000_100,
+                10_000_000,
+                15.0,
+            ),
+            mock_clip(
+                "2026-12-15_21-00-00_Counter-Strike_2.webm",
+                Some("Counter-Strike 2"),
+                1_700_000_200,
+                20_000_000,
+                30.0,
+            ),
+            mock_clip(
+                "2026-12-15_22-00-00_Apex_Legends.mp4",
+                Some("Apex Legends"),
+                1_700_000_300,
+                30_000_000,
+                45.0,
+            ),
+        ];
+        let mut favs = BTreeSet::new();
+        favs.insert(clips[0].metadata.path.clone());
+        library.clips = clips;
+        let output_dir = PathBuf::from("/clips");
+
+        for (w, h) in [
+            (1024.0, 700.0),
+            (1280.0, 800.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(BG_CANVAS))
+                        .show(ui, |ui| {
+                            let _ = library.show(
+                                ui,
+                                "F8",
+                                &output_dir,
+                                &favs,
+                                ActiveClipJobs::default(),
+                            );
+                        });
+                },
+            );
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 }

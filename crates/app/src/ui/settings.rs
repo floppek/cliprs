@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use cliprs_audio::{enumerate_audio_devices, AudioDeviceInfo, AudioDeviceList};
 use cliprs_capture::{enumerate_displays, DisplayDescriptor};
 use cliprs_common::{
-    AppConfig, AudioTrackSettings, CaptureTarget, EncoderPreference, HotkeyConfig, NestripAuthMode,
-    NestripConfig, NestripServer, OverlayConfig, OverlayPosition, QualityPreset, ResolutionPreset,
+    storage::{self, CacheCleanupReport, CacheClearScope, StorageUsageReport},
+    AppConfig, AudioTrackSettings, CaptureTarget, EditorCompressionPreset, EditorExportMode,
+    EditorPreferences, EncoderPreference, HotkeyConfig, NestripAuthMode, NestripConfig,
+    NestripServer, OverlayConfig, OverlayPosition, QualityPreset, ResolutionPreset,
     StorageEstimate, VideoCodec,
 };
 use cliprs_encoder::{available_encoders, EncoderDescriptor};
@@ -19,7 +21,7 @@ use egui::{
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
 
-use crate::hotkey::{parse_hotkey, DEFAULT_SAVE_CLIP_HOTKEY};
+use crate::hotkey::{parse_hotkey, DEFAULT_SAVE_CLIP_HOTKEY, SUGGESTED_OPEN_LATEST_HOTKEY};
 use crate::nestrip::{NestripCredentials, NestripFileStats, NestripFolder};
 use crate::platform::{copy_text_to_clipboard, open_folder_selecting, open_url_in_browser};
 #[cfg(target_os = "windows")]
@@ -73,6 +75,9 @@ pub enum SettingsAction {
     ApplyConfig(Box<AppConfig>),
     ApplyHotkeys(HotkeyConfig),
     ApplyGeneralPreferences(GeneralPreferencesPatch),
+    ApplyEditorPreferences(EditorPreferences),
+    CacheCleared(CacheClearScope),
+    RebuildLibraryMetadata,
     SaveNestripSecrets {
         client_secret: String,
         api_key: String,
@@ -111,6 +116,12 @@ impl fmt::Debug for SettingsAction {
                 .debug_tuple("ApplyGeneralPreferences")
                 .field(prefs)
                 .finish(),
+            Self::ApplyEditorPreferences(prefs) => f
+                .debug_tuple("ApplyEditorPreferences")
+                .field(prefs)
+                .finish(),
+            Self::CacheCleared(scope) => f.debug_tuple("CacheCleared").field(scope).finish(),
+            Self::RebuildLibraryMetadata => f.write_str("RebuildLibraryMetadata"),
             Self::SaveNestripSecrets {
                 client_secret,
                 api_key,
@@ -177,7 +188,9 @@ pub struct SettingsView {
     section: Section,
     draft: AppConfig,
     output_dir_text: String,
+    screenshots_dir_text: String,
     disk: DiskStatus,
+    cache_manager: CacheManagerState,
     pub(super) unavailable_keys: Vec<String>,
     voice_chat_processes_text: String,
     game_allowlist_text: String,
@@ -213,6 +226,11 @@ impl SettingsView {
             draft.start_with_windows = is_start_with_windows_enabled();
         }
         let output_dir_text = draft.output_dir.to_string_lossy().into_owned();
+        let screenshots_dir_text = draft
+            .screenshots_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let voice_chat_processes_text =
             format_process_name_list(&draft.audio.voice_chat.process_names);
         let game_allowlist_text = format_process_name_list(&draft.capture.game_process_allowlist);
@@ -220,7 +238,9 @@ impl SettingsView {
             section: Section::General,
             draft,
             output_dir_text,
+            screenshots_dir_text,
             disk: Default::default(),
+            cache_manager: CacheManagerState::default(),
             unavailable_keys: Vec::new(),
             voice_chat_processes_text,
             game_allowlist_text,
@@ -267,6 +287,25 @@ impl SettingsView {
         self.draft.hotkeys = hotkeys.clone();
     }
 
+    /// Synchronize remembered editor preferences without discarding unrelated draft edits.
+    pub fn sync_editor_preferences(&mut self, prefs: &EditorPreferences) {
+        self.draft.editor = prefs.clone();
+    }
+
+    /// Synchronize the optional screenshots destination directory without discarding other edits.
+    pub fn sync_screenshots_dir(&mut self, dir: Option<PathBuf>) {
+        self.screenshots_dir_text = dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.draft.screenshots_dir = dir;
+    }
+
+    /// Mark the asynchronous Storage & Cache scan stale so it refreshes next time Storage is shown.
+    pub fn refresh_storage_usage(&mut self) {
+        self.cache_manager.mark_stale();
+    }
+
     /// Synchronize the draft's microphone mute state when toggled externally via global hotkey.
     pub fn sync_mic_muted(&mut self, muted: bool) {
         self.draft.audio.microphone.muted = muted;
@@ -280,6 +319,12 @@ impl SettingsView {
             self.draft.start_with_windows = is_start_with_windows_enabled();
         }
         self.output_dir_text = self.draft.output_dir.to_string_lossy().into_owned();
+        self.screenshots_dir_text = self
+            .draft
+            .screenshots_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.voice_chat_processes_text =
             format_process_name_list(&self.draft.audio.voice_chat.process_names);
         self.game_allowlist_text =
@@ -336,6 +381,12 @@ impl SettingsView {
 
         // Keep PathBuf & process lists synced from text fields before validation/dirty check.
         self.draft.output_dir = PathBuf::from(self.output_dir_text.trim());
+        let trimmed_shots = self.screenshots_dir_text.trim();
+        self.draft.screenshots_dir = if trimmed_shots.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed_shots))
+        };
         self.draft.audio.voice_chat.process_names =
             parse_process_name_list(&self.voice_chat_processes_text);
         self.draft.capture.game_process_allowlist =
@@ -401,7 +452,11 @@ impl SettingsView {
                                 ui.spacing_mut().item_spacing.y = 0.0;
 
                                 match self.section {
-                                    Section::General => self.render_general_group(ui, &mut actions),
+                                    Section::General => {
+                                        self.render_general_group(ui, &mut actions);
+                                        ui.add_space(SPACE_6);
+                                        self.render_editor_preferences_group(ui, &mut actions);
+                                    }
                                     Section::Capture => self.render_capture_encoder_group(ui),
                                     Section::Audio => self.render_audio_tracks_group(ui),
                                     Section::Hotkeys => self.render_hotkeys_group(ui, &mut actions),
@@ -665,6 +720,144 @@ impl SettingsView {
                     copy_path_on_save: self.draft.copy_path_on_save,
                     overlay: self.draft.overlay.clone(),
                 },
+            ));
+        }
+    }
+
+    fn render_editor_preferences_group(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+        let mut editor_changed = false;
+        let mut reset_editor = false;
+
+        settings_group_with_action(
+            ui,
+            "Editor",
+            |ui| {
+                if components::ghost_button(ui, Some(Icon::RotateCcw), "Reset editor preferences")
+                    .on_hover_text(
+                        "Restore default export mode, compression preset, snapping, loop, and preview volume without restarting recording",
+                    )
+                    .clicked()
+                {
+                    reset_editor = true;
+                }
+            },
+            |ui| {
+                components::settings_row(
+                    ui,
+                    "Preferred export mode",
+                    Some("Default trim/export behavior when opening a clip"),
+                    |ui| {
+                        let options: Vec<(EditorExportMode, &str)> = vec![
+                            (EditorExportMode::Lossless, "Lossless"),
+                            (EditorExportMode::Precise, "Precise"),
+                            (EditorExportMode::Compress, "Compress"),
+                        ];
+                        if components::segmented_control(
+                            ui,
+                            "settings_editor_export_mode",
+                            &mut self.draft.editor.export_mode,
+                            &options,
+                        ) {
+                            editor_changed = true;
+                        }
+                    },
+                );
+                components::settings_divider(ui);
+
+                let custom_desc = self
+                    .draft
+                    .editor
+                    .custom_target_mb
+                    .map(|mb| format!("Default target size (custom override: {mb:.1} MB)"));
+                components::settings_row(
+                    ui,
+                    "Compression preset",
+                    Some(
+                        custom_desc
+                            .as_deref()
+                            .unwrap_or("Default target file size for quick compression"),
+                    ),
+                    |ui| {
+                        let options: Vec<(EditorCompressionPreset, &str)> = vec![
+                            (EditorCompressionPreset::DiscordFree, "9.5 MB"),
+                            (EditorCompressionPreset::Target25Mb, "25 MB"),
+                            (EditorCompressionPreset::DiscordNitro, "48 MB"),
+                        ];
+                        if components::segmented_control(
+                            ui,
+                            "settings_editor_compression_preset",
+                            &mut self.draft.editor.compression_preset,
+                            &options,
+                        ) {
+                            self.draft.editor.custom_target_mb = None;
+                            editor_changed = true;
+                        }
+                    },
+                );
+                components::settings_divider(ui);
+
+                components::settings_row(
+                    ui,
+                    "Keyframe snapping",
+                    Some("Snap trim start handles to nearby IDR keyframes"),
+                    |ui| {
+                        if components::toggle_switch(ui, &mut self.draft.editor.keyframe_snapping)
+                            .changed()
+                        {
+                            editor_changed = true;
+                        }
+                    },
+                );
+                components::settings_divider(ui);
+
+                components::settings_row(
+                    ui,
+                    "Loop selection",
+                    Some("Automatically wrap playback between trim handles"),
+                    |ui| {
+                        if components::toggle_switch(ui, &mut self.draft.editor.loop_selection)
+                            .changed()
+                        {
+                            editor_changed = true;
+                        }
+                    },
+                );
+                components::settings_divider(ui);
+
+                components::settings_row(
+                    ui,
+                    "Preview master volume",
+                    Some("Playback gain in the built-in clip editor (0–200%)"),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        let vol_pct = self.draft.editor.preview_volume_pct.round() as u32;
+                        render_mono_readout(ui, &format!("{vol_pct}%"), TEXT_PRIMARY);
+                        let mut val = self.draft.editor.preview_volume_pct.clamp(0.0, 200.0);
+                        let resp = components::sleek_slider(
+                            ui,
+                            "settings_editor_preview_volume",
+                            &mut val,
+                            0.0..=200.0,
+                            SLIDER_WIDTH,
+                        );
+                        if resp.changed() {
+                            self.draft.editor.preview_volume_pct = val.round().clamp(0.0, 200.0);
+                        }
+                        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                            editor_changed = true;
+                        }
+                    },
+                );
+            },
+        );
+
+        if reset_editor {
+            self.draft.editor.reset();
+            editor_changed = true;
+        }
+        if editor_changed && self.draft.editor.validate().is_ok() {
+            actions.push(SettingsAction::ApplyEditorPreferences(
+                self.draft.editor.clone(),
             ));
         }
     }
@@ -1252,11 +1445,13 @@ impl SettingsView {
             self.draft.hotkeys.toggle_recording.as_str(),
             self.draft.hotkeys.toggle_mic_mute.as_str(),
             self.draft.hotkeys.open_library.as_str(),
+            self.draft.hotkeys.open_latest_clip.as_str(),
+            self.draft.hotkeys.save_screenshot.as_str(),
             self.draft.hotkeys.quick_save[0].as_str(),
             self.draft.hotkeys.quick_save[1].as_str(),
         ];
         let duplicates = detect_duplicate_hotkeys(&specs);
-        let issues: [Option<&str>; 6] = std::array::from_fn(|i| {
+        let issues: [Option<&str>; 8] = std::array::from_fn(|i| {
             if duplicates[i] {
                 Some("Duplicate shortcut")
             } else if self
@@ -1330,6 +1525,35 @@ impl SettingsView {
                 ) {
                     hotkey_changed = true;
                 }
+                components::settings_divider(ui);
+
+                let open_latest_desc = format!(
+                    "Open the newest saved clip in Editor (optional · suggested: {SUGGESTED_OPEN_LATEST_HOTKEY})"
+                );
+                if render_hotkey_settings_row(
+                    ui,
+                    "settings_hotkey_open_latest_clip",
+                    "Open latest clip",
+                    &open_latest_desc,
+                    &mut self.draft.hotkeys.open_latest_clip,
+                    false,
+                    issues[4],
+                ) {
+                    hotkey_changed = true;
+                }
+                components::settings_divider(ui);
+
+                if render_hotkey_settings_row(
+                    ui,
+                    "settings_hotkey_save_screenshot",
+                    "Save screenshot",
+                    "Save current Editor frame as full-resolution PNG (optional)",
+                    &mut self.draft.hotkeys.save_screenshot,
+                    false,
+                    issues[5],
+                ) {
+                    hotkey_changed = true;
+                }
 
                 for (i, label) in ["Quick save A", "Quick save B"].into_iter().enumerate() {
                     components::settings_divider(ui);
@@ -1343,7 +1567,7 @@ impl SettingsView {
                         ),
                         &mut self.draft.hotkeys.quick_save[i],
                         false,
-                        issues[4 + i],
+                        issues[6 + i],
                     );
                 }
                 ui.add_space(SPACE_1);
@@ -1452,8 +1676,287 @@ impl SettingsView {
                     }
                 },
             );
+            components::settings_divider(ui);
+
+            let default_screenshots = self.draft.output_dir.join("Screenshots");
+            let screenshots_hint = format!(
+                "Default: {} (leave blank to use default)",
+                default_screenshots.display()
+            );
+            components::settings_row(ui, "Screenshots folder", Some(&screenshots_hint), |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_2;
+
+                if components::icon_button(
+                    ui,
+                    Icon::Folder,
+                    "Open screenshots folder",
+                    false,
+                    false,
+                )
+                .clicked()
+                {
+                    let target = self.draft.effective_screenshots_dir();
+                    let _ = std::fs::create_dir_all(&target);
+                    if let Err(err) = open_folder_selecting(&target) {
+                        actions.push(SettingsAction::ToastError(format!(
+                            "Failed to open screenshots folder: {err}"
+                        )));
+                    }
+                }
+
+                if components::secondary_button(ui, None, "Browse…").clicked() {
+                    let mut dialog = rfd::FileDialog::new();
+                    let cur = self.draft.effective_screenshots_dir();
+                    if cur.is_dir() {
+                        dialog = dialog.set_directory(&cur);
+                    } else if self.draft.output_dir.is_dir() {
+                        dialog = dialog.set_directory(&self.draft.output_dir);
+                    }
+                    if let Some(picked) = dialog.pick_folder() {
+                        self.screenshots_dir_text = picked.to_string_lossy().into_owned();
+                        self.draft.screenshots_dir = Some(picked);
+                    }
+                }
+
+                let field_w = ui.available_width().clamp(140.0, 280.0);
+                let resp = components::text_field(
+                    ui,
+                    &mut self.screenshots_dir_text,
+                    "Default (<clips>/Screenshots)",
+                    field_w,
+                    true,
+                );
+                if resp.changed() {
+                    let trimmed = self.screenshots_dir_text.trim();
+                    self.draft.screenshots_dir = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+                }
+                if !self.screenshots_dir_text.trim().is_empty() {
+                    resp.on_hover_text(self.screenshots_dir_text.trim());
+                }
+            });
             self.disk.show(ui, &self.draft.output_dir);
         });
+
+        ui.add_space(SPACE_6);
+
+        let clips_dir = self.draft.output_dir.clone();
+        self.cache_manager.poll(ui.ctx(), &clips_dir, actions);
+        self.cache_manager.ensure_scan(ui.ctx(), &clips_dir);
+
+        let busy = self.cache_manager.is_busy();
+        let report = self.cache_manager.report;
+        let feedback = self.cache_manager.feedback.clone();
+        let mut refresh_clicked = false;
+        let mut clear_req: Option<CacheClearScope> = None;
+        let mut clean_unused_clicked = false;
+        let mut rebuild_clicked = false;
+
+        settings_group_with_action(
+            ui,
+            "Cache Management",
+            |ui| {
+                if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        components::ghost_button(ui, Some(Icon::Refresh), "Scan")
+                    })
+                    .inner
+                    .on_hover_text("Recalculate saved clip storage and cache sizes")
+                    .clicked()
+                {
+                    refresh_clicked = true;
+                }
+            },
+            |ui| {
+                ui.add_space(SPACE_3);
+                if let Some(ref usage) = report {
+                    let clip_word = if usage.clips_count == 1 {
+                        "clip"
+                    } else {
+                        "clips"
+                    };
+                    let thumb_word = if usage.thumbnail_cache_count == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    };
+                    let meta_word = if usage.metadata_cache_count == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    };
+                    Frame::NONE
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CORNER_SM)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(SPACE_4, SPACE_2);
+                                render_estimate_metric(
+                                    ui,
+                                    "Saved clips",
+                                    &format!(
+                                        "{} ({} {clip_word})",
+                                        format_bytes(usage.clips_bytes),
+                                        usage.clips_count
+                                    ),
+                                    TEXT_PRIMARY,
+                                );
+                                render_estimate_metric(
+                                    ui,
+                                    "Thumbnail cache",
+                                    &format!(
+                                        "{} ({} {thumb_word})",
+                                        format_bytes(usage.thumbnail_cache_bytes),
+                                        usage.thumbnail_cache_count
+                                    ),
+                                    TEXT_SECONDARY,
+                                );
+                                render_estimate_metric(
+                                    ui,
+                                    "Metadata cache",
+                                    &format!(
+                                        "{} ({} {meta_word})",
+                                        format_bytes(usage.metadata_cache_bytes),
+                                        usage.metadata_cache_count
+                                    ),
+                                    TEXT_SECONDARY,
+                                );
+                                render_estimate_metric(
+                                    ui,
+                                    "Total cache",
+                                    &format_bytes(usage.total_cache_bytes),
+                                    TEXT_PRIMARY,
+                                );
+                                let avail_str = usage
+                                    .available_disk_bytes
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "Unavailable".to_string());
+                                let avail_color = match usage.available_disk_bytes {
+                                    Some(n) if n < storage::LOW_SPACE => STATUS_WARNING,
+                                    _ => TEXT_SECONDARY,
+                                };
+                                render_estimate_metric(
+                                    ui,
+                                    "Available disk",
+                                    &avail_str,
+                                    avail_color,
+                                );
+                            });
+                        });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Scanning clips and cache sizes…")
+                                .font(font_regular(12.5))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
+
+                if busy {
+                    ui.add_space(SPACE_2);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(self.cache_manager.busy_label())
+                                .font(font_regular(12.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                } else if let Some(ref fb) = feedback {
+                    ui.add_space(SPACE_2);
+                    match fb {
+                        CacheFeedback::Success(msg) => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                components::icon_widget(ui, Icon::Check, 14.0, STATUS_LIVE);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .font(font_regular(12.0))
+                                        .color(STATUS_LIVE),
+                                );
+                            });
+                        }
+                        CacheFeedback::Error(msg) => {
+                            render_inline_error_banner(ui, msg);
+                        }
+                    }
+                }
+
+                ui.add_space(SPACE_3);
+                ui.label(
+                    RichText::new(
+                        "Cache actions only touch cliprs thumbnails and probe metadata. Recordings, exports, screenshots, config, and credentials are never modified.",
+                    )
+                    .font(font_regular(11.5))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(SPACE_3);
+
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(SPACE_2, SPACE_2);
+                        if components::secondary_button(ui, None, "Clear thumbnail cache")
+                            .on_hover_text(
+                                "Delete cached thumbnail PNGs (regenerated automatically)",
+                            )
+                            .clicked()
+                        {
+                            clear_req = Some(CacheClearScope::Thumbnails);
+                        }
+                        if components::secondary_button(ui, None, "Clear metadata cache")
+                            .on_hover_text("Delete cached clip probe metadata JSON files")
+                            .clicked()
+                        {
+                            clear_req = Some(CacheClearScope::Metadata);
+                        }
+                        if components::secondary_button(ui, Some(Icon::Trash), "Clear all cache")
+                            .on_hover_text("Delete all cached thumbnails and metadata")
+                            .clicked()
+                        {
+                            clear_req = Some(CacheClearScope::All);
+                        }
+                        if components::secondary_button(ui, None, "Clean unused cache entries")
+                            .on_hover_text("Remove stale cache files for deleted or renamed clips")
+                            .clicked()
+                        {
+                            clean_unused_clicked = true;
+                        }
+                        if components::secondary_button(
+                            ui,
+                            Some(Icon::Refresh),
+                            "Rebuild library metadata",
+                        )
+                        .on_hover_text("Clear cached metadata and rescan the clips folder")
+                        .clicked()
+                        {
+                            rebuild_clicked = true;
+                        }
+                    });
+                });
+
+                ui.add_space(SPACE_3);
+            },
+        );
+
+        if refresh_clicked {
+            self.cache_manager.start_scan(ui.ctx(), &clips_dir);
+        } else if let Some(scope) = clear_req {
+            self.cache_manager.start_clear(ui.ctx(), &clips_dir, scope);
+        } else if clean_unused_clicked {
+            self.cache_manager.start_clean_unused(ui.ctx(), &clips_dir);
+        } else if rebuild_clicked {
+            self.cache_manager.start_rebuild(ui.ctx(), &clips_dir);
+        }
     }
 
     fn render_cloud_upload_group(
@@ -2493,6 +2996,247 @@ fn format_mb_compact(mb: f64) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CacheFeedback {
+    Success(String),
+    Error(String),
+}
+
+enum CacheTaskMessage {
+    Scanned(StorageUsageReport),
+    Cleared {
+        scope: CacheClearScope,
+        rebuild: bool,
+        report: std::result::Result<CacheCleanupReport, String>,
+    },
+    CleanedUnused(std::result::Result<CacheCleanupReport, String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheBusyKind {
+    Scanning,
+    Clearing(CacheClearScope),
+    Rebuilding,
+    CleaningUnused,
+}
+
+#[derive(Default)]
+struct CacheManagerState {
+    folder: PathBuf,
+    report: Option<StorageUsageReport>,
+    checked_at: Option<std::time::Instant>,
+    busy: Option<CacheBusyKind>,
+    rx: Option<crossbeam_channel::Receiver<CacheTaskMessage>>,
+    feedback: Option<CacheFeedback>,
+}
+
+impl CacheManagerState {
+    fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    fn mark_stale(&mut self) {
+        self.checked_at = None;
+    }
+
+    fn busy_label(&self) -> &'static str {
+        match self.busy {
+            Some(CacheBusyKind::Scanning) => "Scanning storage and cache…",
+            Some(CacheBusyKind::Clearing(CacheClearScope::Thumbnails)) => {
+                "Clearing thumbnail cache…"
+            }
+            Some(CacheBusyKind::Clearing(CacheClearScope::Metadata)) => "Clearing metadata cache…",
+            Some(CacheBusyKind::Clearing(CacheClearScope::All)) => "Clearing all cache…",
+            Some(CacheBusyKind::Rebuilding) => "Rebuilding library metadata…",
+            Some(CacheBusyKind::CleaningUnused) => "Cleaning unused cache entries…",
+            None => "",
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context, clips_dir: &Path, actions: &mut Vec<SettingsAction>) {
+        let Some(ref rx) = self.rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(msg) => {
+                self.rx = None;
+                self.busy = None;
+                match msg {
+                    CacheTaskMessage::Scanned(usage) => {
+                        self.report = Some(usage);
+                        self.checked_at = Some(std::time::Instant::now());
+                    }
+                    CacheTaskMessage::Cleared {
+                        scope,
+                        rebuild,
+                        report,
+                    } => match report {
+                        Ok(r) => {
+                            if rebuild {
+                                self.feedback = Some(CacheFeedback::Success(
+                                    format_cleanup_feedback("Rebuilding library metadata", &r),
+                                ));
+                                actions.push(SettingsAction::RebuildLibraryMetadata);
+                            } else {
+                                let label = match scope {
+                                    CacheClearScope::Thumbnails => "thumbnail cache",
+                                    CacheClearScope::Metadata => "metadata cache",
+                                    CacheClearScope::All => "all cache",
+                                };
+                                self.feedback = Some(CacheFeedback::Success(
+                                    format_cleanup_feedback(&format!("Cleared {label}"), &r),
+                                ));
+                                actions.push(SettingsAction::CacheCleared(scope));
+                            }
+                            self.start_scan(ctx, clips_dir);
+                        }
+                        Err(err) => {
+                            self.feedback =
+                                Some(CacheFeedback::Error(format!("Cache cleanup failed: {err}")));
+                        }
+                    },
+                    CacheTaskMessage::CleanedUnused(report) => match report {
+                        Ok(r) => {
+                            self.feedback = Some(CacheFeedback::Success(format_cleanup_feedback(
+                                "Cleaned unused cache entries",
+                                &r,
+                            )));
+                            self.start_scan(ctx, clips_dir);
+                        }
+                        Err(err) => {
+                            self.feedback =
+                                Some(CacheFeedback::Error(format!("Cleanup failed: {err}")));
+                        }
+                    },
+                }
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.busy = None;
+                self.feedback = Some(CacheFeedback::Error(
+                    "Storage task stopped unexpectedly".to_string(),
+                ));
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn ensure_scan(&mut self, ctx: &egui::Context, clips_dir: &Path) {
+        if self.is_busy() || clips_dir.as_os_str().is_empty() {
+            return;
+        }
+        let needs_scan = self.folder != clips_dir
+            || self.report.is_none()
+            || self.checked_at.is_none_or(|t| t.elapsed().as_secs() >= 30);
+        if needs_scan {
+            self.start_scan(ctx, clips_dir);
+        }
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context, clips_dir: &Path) {
+        if self.folder != clips_dir {
+            self.report = None;
+            self.folder = clips_dir.to_path_buf();
+        }
+        self.busy = Some(CacheBusyKind::Scanning);
+        let dir = clips_dir.to_path_buf();
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.rx = Some(rx);
+        std::thread::Builder::new()
+            .name("cliprs-cache-scan".into())
+            .spawn(move || {
+                let usage = storage::scan_storage_usage(&dir);
+                let _ = tx.send(CacheTaskMessage::Scanned(usage));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn start_clear(&mut self, ctx: &egui::Context, clips_dir: &Path, scope: CacheClearScope) {
+        self.folder = clips_dir.to_path_buf();
+        self.busy = Some(CacheBusyKind::Clearing(scope));
+        self.feedback = None;
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.rx = Some(rx);
+        std::thread::Builder::new()
+            .name("cliprs-cache-clear".into())
+            .spawn(move || {
+                let res = storage::clear_cache(scope).map_err(|e| e.to_string());
+                let _ = tx.send(CacheTaskMessage::Cleared {
+                    scope,
+                    rebuild: false,
+                    report: res,
+                });
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn start_rebuild(&mut self, ctx: &egui::Context, clips_dir: &Path) {
+        self.folder = clips_dir.to_path_buf();
+        self.busy = Some(CacheBusyKind::Rebuilding);
+        self.feedback = None;
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.rx = Some(rx);
+        std::thread::Builder::new()
+            .name("cliprs-cache-rebuild".into())
+            .spawn(move || {
+                let res =
+                    storage::clear_cache(CacheClearScope::Metadata).map_err(|e| e.to_string());
+                let _ = tx.send(CacheTaskMessage::Cleared {
+                    scope: CacheClearScope::Metadata,
+                    rebuild: true,
+                    report: res,
+                });
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn start_clean_unused(&mut self, ctx: &egui::Context, clips_dir: &Path) {
+        self.folder = clips_dir.to_path_buf();
+        self.busy = Some(CacheBusyKind::CleaningUnused);
+        self.feedback = None;
+        let dir = clips_dir.to_path_buf();
+        let ctx = ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.rx = Some(rx);
+        std::thread::Builder::new()
+            .name("cliprs-cache-clean".into())
+            .spawn(move || {
+                let res = storage::clean_orphaned_cache(&dir).map_err(|e| e.to_string());
+                let _ = tx.send(CacheTaskMessage::CleanedUnused(res));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+}
+
+fn format_cleanup_feedback(prefix: &str, report: &CacheCleanupReport) -> String {
+    let base = if report.removed_files == 0 {
+        format!("{prefix} — nothing to remove")
+    } else {
+        let word = if report.removed_files == 1 {
+            "entry"
+        } else {
+            "entries"
+        };
+        format!(
+            "{prefix} — removed {} {word}, freed {}",
+            report.removed_files,
+            format_bytes(report.reclaimed_bytes)
+        )
+    };
+    if report.skipped_unsafe > 0 {
+        format!("{base} (skipped {} unsafe item(s))", report.skipped_unsafe)
+    } else {
+        base
+    }
+}
+
 #[derive(Default)]
 struct DiskStatus {
     folder: PathBuf,
@@ -2824,9 +3568,9 @@ fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-fn detect_duplicate_hotkeys(specs: &[&str; 6]) -> [bool; 6] {
+fn detect_duplicate_hotkeys(specs: &[&str; 8]) -> [bool; 8] {
     let mut seen = HashSet::new();
-    let mut duplicates = [false; 6];
+    let mut duplicates = [false; 8];
     for (idx, spec) in specs.iter().enumerate() {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -2980,6 +3724,8 @@ pub fn validate_hotkeys_only(hotkeys: &HotkeyConfig) -> std::result::Result<(), 
         ("Toggle Recording", hotkeys.toggle_recording.as_str(), false),
         ("Toggle Mic Mute", hotkeys.toggle_mic_mute.as_str(), false),
         ("Open Library", hotkeys.open_library.as_str(), false),
+        ("Open Latest Clip", hotkeys.open_latest_clip.as_str(), false),
+        ("Save Screenshot", hotkeys.save_screenshot.as_str(), false),
         ("Quick save A", hotkeys.quick_save[0].as_str(), false),
         ("Quick save B", hotkeys.quick_save[1].as_str(), false),
     ];
@@ -3745,5 +4491,231 @@ mod tests {
             assert_eq!(view.draft.capture.fps, preset.fps());
             assert_eq!(view.draft.encoder.bitrate_kbps, preset.bitrate_kbps());
         }
+    }
+
+    #[test]
+    fn hotkey_duplicate_check_covers_open_latest_clip_and_save_screenshot() {
+        let mut cfg = AppConfig::default();
+        cfg.hotkeys.save_clip = "F8".to_string();
+        cfg.hotkeys.open_latest_clip = SUGGESTED_OPEN_LATEST_HOTKEY.to_string();
+        cfg.hotkeys.save_screenshot = "Ctrl+Shift+P".to_string();
+        assert!(validate_settings_draft(&cfg).is_ok());
+
+        // Duplicate between save_clip and open_latest_clip
+        cfg.hotkeys.open_latest_clip = "f8".to_string();
+        let err = validate_hotkeys_only(&cfg.hotkeys).unwrap_err();
+        assert!(err.contains("Duplicate hotkey"));
+
+        // Duplicate between open_latest_clip and save_screenshot
+        cfg.hotkeys.open_latest_clip = "Ctrl+Shift+P".to_string();
+        cfg.hotkeys.save_screenshot = "ctrl+shift+p".to_string();
+        let err2 = validate_hotkeys_only(&cfg.hotkeys).unwrap_err();
+        assert!(err2.contains("Duplicate hotkey"));
+
+        let specs = [
+            "F8",
+            "Alt+F9",
+            "Alt+M",
+            "Alt+F11",
+            "Ctrl+Shift+P",
+            "ctrl+shift+p",
+            "",
+            "",
+        ];
+        let dups = detect_duplicate_hotkeys(&specs);
+        assert_eq!(
+            dups,
+            [false, false, false, false, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn resetting_editor_preferences_emits_apply_and_never_restarts_pipeline() {
+        let mut base = AppConfig::default();
+        base.editor.compression_preset = EditorCompressionPreset::DiscordNitro;
+        base.editor.custom_target_mb = Some(15.0);
+        base.editor.export_mode = EditorExportMode::Precise;
+        base.editor.keyframe_snapping = false;
+        base.editor.loop_selection = true;
+        base.editor.preview_volume_pct = 145.0;
+
+        let mut reset_cfg = base.clone();
+        reset_cfg.editor.reset();
+        assert_eq!(reset_cfg.editor, EditorPreferences::default());
+        assert!(!needs_pipeline_restart(&base, &reset_cfg));
+
+        // Changing screenshots_dir also does NOT require pipeline restart.
+        let mut shots_cfg = base.clone();
+        shots_cfg.screenshots_dir = Some(PathBuf::from("D:/Screenshots"));
+        assert!(!needs_pipeline_restart(&base, &shots_cfg));
+
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+        let config_path = PathBuf::from("/tmp/cliprs_editor_reset.toml");
+        let mut view = SettingsView::new(&base);
+        let status = NestripUiStatus::default();
+        view.section = Section::General;
+
+        let mut reset_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080.0, 1400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.fill(BG_CANVAS))
+                    .show(ui, |ui| {
+                        let _ = view.show(ui, &base, &config_path, &status);
+                    });
+            },
+        );
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == "Reset editor preferences" {
+                    reset_rect = clipped.shape.visual_bounding_rect();
+                }
+            }
+        }
+        out.textures_delta.clear();
+        assert!(
+            reset_rect.is_positive(),
+            "expected Reset editor preferences button"
+        );
+
+        let pos = reset_rect.center();
+        let mut emitted = Vec::new();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1080.0, 1400.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(BG_CANVAS))
+                        .show(ui, |ui| {
+                            emitted.extend(view.show(ui, &base, &config_path, &status));
+                        });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            emitted.iter().any(|a| matches!(
+                a,
+                SettingsAction::ApplyEditorPreferences(p) if *p == EditorPreferences::default()
+            )),
+            "clicking Reset editor preferences must emit ApplyEditorPreferences(default)"
+        );
+        assert_eq!(view.draft.editor, EditorPreferences::default());
+    }
+
+    #[test]
+    fn cache_management_ui_states_and_feedback_formatting() {
+        let empty = CacheCleanupReport {
+            removed_files: 0,
+            reclaimed_bytes: 0,
+            skipped_unsafe: 0,
+        };
+        assert_eq!(
+            format_cleanup_feedback("Cleared thumbnail cache", &empty),
+            "Cleared thumbnail cache — nothing to remove"
+        );
+
+        let cleaned = CacheCleanupReport {
+            removed_files: 3,
+            reclaimed_bytes: 2 * 1024 * 1024,
+            skipped_unsafe: 1,
+        };
+        let msg = format_cleanup_feedback("Cleaned unused cache entries", &cleaned);
+        assert!(msg.contains("removed 3 entries"));
+        assert!(msg.contains("2.0 MB"));
+        assert!(msg.contains("skipped 1 unsafe item(s)"));
+
+        // Verify Storage section renders loaded metrics, busy state, success, and error states
+        // across all target viewports without panics.
+        let ctx = egui::Context::default();
+        apply_cliprs_theme(&ctx);
+        let cfg = AppConfig::default();
+        let config_path = PathBuf::from("/tmp/cliprs_cache_ui.toml");
+        let status = NestripUiStatus::default();
+        let mut view = SettingsView::new(&cfg);
+        view.section = Section::Storage;
+        view.cache_manager.folder = cfg.output_dir.clone();
+        view.cache_manager.checked_at = Some(std::time::Instant::now());
+        view.cache_manager.report = Some(StorageUsageReport {
+            clips_bytes: 512 * 1024 * 1024,
+            clips_count: 12,
+            thumbnail_cache_bytes: 3 * 1024 * 1024,
+            thumbnail_cache_count: 12,
+            metadata_cache_bytes: 256 * 1024,
+            metadata_cache_count: 12,
+            total_cache_bytes: 3 * 1024 * 1024 + 256 * 1024,
+            total_cache_count: 24,
+            available_disk_bytes: Some(120 * 1024 * 1024 * 1024),
+        });
+        view.cache_manager.feedback = Some(CacheFeedback::Success(msg));
+
+        for (w, h) in [
+            (1024.0, 700.0),
+            (1280.0, 800.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(BG_CANVAS))
+                        .show(ui, |ui| {
+                            let _ = view.show(ui, &cfg, &config_path, &status);
+                        });
+                },
+            );
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.iter().any(|t| t == "Cache Management"));
+            assert!(texts.iter().any(|t| t == "Saved clips"));
+            assert!(texts.iter().any(|t| t == "Thumbnail cache"));
+            assert!(texts.iter().any(|t| t == "Metadata cache"));
+            assert!(texts.iter().any(|t| t == "Total cache"));
+            assert!(texts.iter().any(|t| t == "Available disk"));
+            out.textures_delta.clear();
+        }
+
+        // Verify poll emits RebuildLibraryMetadata on rebuild completion and CacheCleared otherwise.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        view.cache_manager.rx = Some(rx);
+        view.cache_manager.busy = Some(CacheBusyKind::Rebuilding);
+        tx.send(CacheTaskMessage::Cleared {
+            scope: CacheClearScope::Metadata,
+            rebuild: true,
+            report: Ok(cleaned),
+        })
+        .unwrap();
+        let mut actions = Vec::new();
+        view.cache_manager.poll(&ctx, &cfg.output_dir, &mut actions);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, SettingsAction::RebuildLibraryMetadata)));
     }
 }

@@ -31,13 +31,17 @@ pub use compress::{
     DISCORD_NITRO_BASIC_TARGET_MB,
 };
 pub use demux::{
-    parse_mp4, parse_mp4_reader, probe_clip, ClipProbe, DemuxedAudioTrack, DemuxedMp4,
-    DemuxedSample, DemuxedVideoTrack, EditListEntry,
+    parse_mp4, parse_mp4_reader, probe_clip, probe_clip_details, AudioTrackTechnicalInfo,
+    ClipProbe, ClipTechnicalInfo, DemuxedAudioTrack, DemuxedMp4, DemuxedSample, DemuxedVideoTrack,
+    EditListEntry,
 };
 pub use playback::{
     decode_clip_audio_tracks, soft_clip, AudioPreviewMixer, ContinuousVideoDecoder,
     DecodedAudioTrack, DecodedAudioTracks, TimedPreviewFrame, MAX_PREVIEW_AUDIO_SECS,
     PREVIEW_AUDIO_CHANNELS, PREVIEW_AUDIO_SAMPLE_RATE,
 };
-pub use thumbnail::{extract_preview_frame_rgba, extract_thumbnail, PreviewFrame};
+pub use thumbnail::{
+    extract_full_resolution_frame_rgba, extract_preview_frame_rgba, extract_thumbnail,
+    save_frame_png, save_screenshot_png, PreviewFrame,
+};
 pub use trim::{trim_clip, trim_clip_lossless, trim_clip_precise, TrimOptions, TrimReport};

@@ -291,6 +291,12 @@ pub struct HotkeyConfig {
     pub toggle_recording: String,
     pub toggle_mic_mute: String,
     pub open_library: String,
+    /// Optional shortcut to restore `cliprs` and open the latest completed clip in the Editor.
+    /// Unbound (`""`) by default; UI suggests `"Ctrl+Shift+F8"`.
+    pub open_latest_clip: String,
+    /// Optional shortcut to save a full-resolution screenshot from the Editor's current frame.
+    /// Unbound (`""`) by default.
+    pub save_screenshot: String,
 }
 
 impl Default for HotkeyConfig {
@@ -306,6 +312,8 @@ impl Default for HotkeyConfig {
             toggle_recording: "Alt+F9".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
             open_library: "Alt+F11".to_string(),
+            open_latest_clip: String::new(),
+            save_screenshot: String::new(),
         }
     }
 }
@@ -546,6 +554,129 @@ impl NestripConfig {
     }
 }
 
+/// Default target-size compression preset remembered by the built-in clip editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorCompressionPreset {
+    #[default]
+    #[serde(alias = "DiscordFree", alias = "discord_9_5mb", alias = "9.5mb")]
+    DiscordFree,
+    #[serde(alias = "Target25Mb", alias = "25mb")]
+    Target25Mb,
+    #[serde(alias = "DiscordNitro", alias = "48mb")]
+    DiscordNitro,
+}
+
+impl EditorCompressionPreset {
+    pub const ALL: [Self; 3] = [Self::DiscordFree, Self::Target25Mb, Self::DiscordNitro];
+
+    /// Target output ceiling in decimal megabytes.
+    pub const fn target_mb(self) -> f64 {
+        match self {
+            Self::DiscordFree => 9.5,
+            Self::Target25Mb => 25.0,
+            Self::DiscordNitro => 48.0,
+        }
+    }
+
+    /// Human-readable label for Settings and Editor controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DiscordFree => "9.5 MB (Discord)",
+            Self::Target25Mb => "25 MB",
+            Self::DiscordNitro => "48 MB (Nitro Basic)",
+        }
+    }
+}
+
+/// Preferred export mode remembered by the built-in clip editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorExportMode {
+    #[default]
+    #[serde(alias = "Lossless")]
+    Lossless,
+    #[serde(alias = "Precise")]
+    Precise,
+    #[serde(alias = "Compress")]
+    Compress,
+}
+
+impl EditorExportMode {
+    pub const ALL: [Self; 3] = [Self::Lossless, Self::Precise, Self::Compress];
+
+    /// Human-readable label for Settings and Editor controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lossless => "Lossless (Keyframe)",
+            Self::Precise => "Precise (Re-encode)",
+            Self::Compress => "Compress",
+        }
+    }
+}
+
+/// Non-destructive editor preferences persisted in `config.toml`.
+///
+/// Intentionally excludes transient per-clip state such as trim in/out points or per-track mutes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorPreferences {
+    pub compression_preset: EditorCompressionPreset,
+    /// Optional custom target size in MB overriding `compression_preset` when set (`0.5..=2048.0`).
+    pub custom_target_mb: Option<f64>,
+    pub export_mode: EditorExportMode,
+    pub keyframe_snapping: bool,
+    pub loop_selection: bool,
+    /// Master preview playback volume percentage (`0.0..=200.0`, default `100.0`).
+    pub preview_volume_pct: f32,
+}
+
+impl Default for EditorPreferences {
+    fn default() -> Self {
+        Self {
+            compression_preset: EditorCompressionPreset::DiscordFree,
+            custom_target_mb: None,
+            export_mode: EditorExportMode::Lossless,
+            keyframe_snapping: true,
+            loop_selection: false,
+            preview_volume_pct: 100.0,
+        }
+    }
+}
+
+impl EditorPreferences {
+    /// Reset all remembered editor preferences back to defaults.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Effective compression target size in MB (custom override if valid, otherwise preset).
+    pub fn effective_target_mb(&self) -> f64 {
+        self.custom_target_mb
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| self.compression_preset.target_mb())
+    }
+
+    /// Validate persisted editor preference bounds.
+    pub fn validate(&self) -> Result<()> {
+        if !self.preview_volume_pct.is_finite() || !(0.0..=200.0).contains(&self.preview_volume_pct)
+        {
+            return Err(ClipError::Config(format!(
+                "editor.preview_volume_pct must be in 0.0..=200.0, got {}",
+                self.preview_volume_pct
+            )));
+        }
+        if let Some(target_mb) = self.custom_target_mb {
+            if !target_mb.is_finite() || !(0.5..=2048.0).contains(&target_mb) {
+                return Err(ClipError::Config(format!(
+                    "editor.custom_target_mb must be in 0.5..=2048.0, got {target_mb}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -567,7 +698,13 @@ pub struct AppConfig {
     pub overlay: OverlayConfig,
     #[serde(default)]
     pub nestrip: NestripConfig,
+    #[serde(default)]
+    pub editor: EditorPreferences,
     pub output_dir: PathBuf,
+    /// Optional custom destination directory for editor screenshots.
+    /// Defaults to `<output_dir>/Screenshots` when `None`.
+    #[serde(default)]
+    pub screenshots_dir: Option<PathBuf>,
     pub start_with_windows: bool,
     pub start_minimized: bool,
     #[serde(default = "default_true")]
@@ -592,7 +729,9 @@ impl Default for AppConfig {
             quick_save_secs: [60, 120],
             overlay: OverlayConfig::default(),
             nestrip: NestripConfig::default(),
+            editor: EditorPreferences::default(),
             output_dir: Self::default_output_dir(),
+            screenshots_dir: None,
             start_with_windows: false,
             start_minimized: false,
             close_to_tray: true,
@@ -745,10 +884,18 @@ impl AppConfig {
         }
         self.overlay.validate()?;
         self.nestrip.validate()?;
+        self.editor.validate()?;
         if self.output_dir.as_os_str().is_empty() {
             return Err(ClipError::Config(
                 "output_dir must not be empty".to_string(),
             ));
+        }
+        if let Some(ref dir) = self.screenshots_dir {
+            if dir.as_os_str().to_string_lossy().trim().is_empty() {
+                return Err(ClipError::Config(
+                    "screenshots_dir must not be empty when set".to_string(),
+                ));
+            }
         }
         if let Some(days) = self.auto_delete_after_days {
             if days == 0 {
@@ -765,6 +912,16 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+
+    /// Effective destination directory for editor screenshots (`<output_dir>/Screenshots`
+    /// unless a custom `screenshots_dir` is configured).
+    pub fn effective_screenshots_dir(&self) -> PathBuf {
+        self.screenshots_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.output_dir.join("Screenshots"))
     }
 
     /// Standard clip output directory (`~/Videos/cliprs`, falling back to `./clips`).
@@ -877,6 +1034,70 @@ mod tests {
         assert_eq!(hotkeys.save_clip, "Ctrl+Shift+S");
         #[cfg(not(target_os = "macos"))]
         assert_eq!(hotkeys.save_clip, "F8");
+        assert!(hotkeys.open_latest_clip.is_empty());
+        assert!(hotkeys.save_screenshot.is_empty());
         hotkeys.validate().expect("default hotkeys must validate");
+    }
+
+    #[test]
+    fn editor_preferences_and_new_fields_migrate_roundtrip_and_validate() {
+        let legacy: AppConfig = toml::from_str("output_dir = \"clips\"\n").expect("legacy parse");
+        assert_eq!(legacy.editor, EditorPreferences::default());
+        assert_eq!(legacy.screenshots_dir, None);
+        assert_eq!(
+            legacy.effective_screenshots_dir(),
+            PathBuf::from("clips").join("Screenshots")
+        );
+        assert!(legacy.hotkeys.open_latest_clip.is_empty());
+        assert!(legacy.hotkeys.save_screenshot.is_empty());
+        legacy.validate().expect("legacy config must validate");
+
+        let mut cfg = AppConfig::default();
+        cfg.editor.compression_preset = EditorCompressionPreset::Target25Mb;
+        cfg.editor.custom_target_mb = Some(15.5);
+        cfg.editor.export_mode = EditorExportMode::Precise;
+        cfg.editor.keyframe_snapping = false;
+        cfg.editor.loop_selection = true;
+        cfg.editor.preview_volume_pct = 135.0;
+        cfg.screenshots_dir = Some(PathBuf::from("my_shots"));
+        cfg.hotkeys.open_latest_clip = "Ctrl+Shift+F8".to_string();
+        cfg.hotkeys.save_screenshot = "Ctrl+Shift+P".to_string();
+        cfg.validate().expect("customized config must validate");
+
+        assert_eq!(cfg.effective_screenshots_dir(), PathBuf::from("my_shots"));
+        assert_eq!(cfg.editor.effective_target_mb(), 15.5);
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize");
+        let reparsed: AppConfig = toml::from_str(&serialized).expect("deserialize");
+        assert_eq!(reparsed, cfg);
+
+        // Reset restores defaults without touching unrelated settings.
+        let mut prefs = cfg.editor.clone();
+        prefs.reset();
+        assert_eq!(prefs, EditorPreferences::default());
+        assert_eq!(prefs.effective_target_mb(), 9.5);
+
+        // Validation bounds.
+        let mut bad = AppConfig::default();
+        bad.editor.preview_volume_pct = 201.0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = AppConfig::default();
+        bad.editor.preview_volume_pct = f32::NAN;
+        assert!(bad.validate().is_err());
+
+        let mut bad = AppConfig::default();
+        bad.editor.custom_target_mb = Some(0.1);
+        assert!(bad.validate().is_err());
+
+        let mut bad = AppConfig::default();
+        bad.editor.custom_target_mb = Some(3000.0);
+        assert!(bad.validate().is_err());
+
+        let bad = AppConfig {
+            screenshots_dir: Some(PathBuf::from("   ")),
+            ..AppConfig::default()
+        };
+        assert!(bad.validate().is_err());
     }
 }

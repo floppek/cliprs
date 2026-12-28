@@ -22,6 +22,8 @@ const MENU_ID_TOGGLE_RECORDING: &str = "cliprs.toggle_recording";
 #[cfg(any(test, not(target_os = "linux")))]
 const MENU_ID_OPEN_APP: &str = "cliprs.open_app";
 #[cfg(any(test, not(target_os = "linux")))]
+const MENU_ID_OPEN_LATEST_CLIP: &str = "cliprs.open_latest_clip";
+#[cfg(any(test, not(target_os = "linux")))]
 const MENU_ID_OPEN_CLIPS_FOLDER: &str = "cliprs.open_clips_folder";
 #[cfg(any(test, not(target_os = "linux")))]
 const MENU_ID_QUIT: &str = "cliprs.quit";
@@ -34,6 +36,7 @@ pub enum TrayCommand {
     SaveClip,
     ToggleRecording,
     OpenApp,
+    OpenLatestClip,
     OpenClipsFolder,
     Quit,
 }
@@ -128,6 +131,8 @@ impl TrayDaemon {
         let save_item = MenuItem::with_id(MENU_ID_SAVE_CLIP, &save_label, true, None);
         let toggle_item = MenuItem::with_id(MENU_ID_TOGGLE_RECORDING, toggle_label, true, None);
         let open_app_item = MenuItem::with_id(MENU_ID_OPEN_APP, "Open Cliprs", true, None);
+        let open_latest_item =
+            MenuItem::with_id(MENU_ID_OPEN_LATEST_CLIP, "Open latest clip", true, None);
         let open_folder_item =
             MenuItem::with_id(MENU_ID_OPEN_CLIPS_FOLDER, "Open Clips Folder", true, None);
         let quit_item = MenuItem::with_id(MENU_ID_QUIT, "Quit", true, None);
@@ -137,6 +142,7 @@ impl TrayDaemon {
             .and_then(|_| menu.append(&toggle_item))
             .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
             .and_then(|_| menu.append(&open_app_item))
+            .and_then(|_| menu.append(&open_latest_item))
             .and_then(|_| menu.append(&open_folder_item))
             .and_then(|_| menu.append(&PredefinedMenuItem::separator()))
             .and_then(|_| menu.append(&quit_item))
@@ -231,6 +237,7 @@ fn menu_id_to_command(id: &str) -> Option<TrayCommand> {
         MENU_ID_SAVE_CLIP => Some(TrayCommand::SaveClip),
         MENU_ID_TOGGLE_RECORDING => Some(TrayCommand::ToggleRecording),
         MENU_ID_OPEN_APP => Some(TrayCommand::OpenApp),
+        MENU_ID_OPEN_LATEST_CLIP => Some(TrayCommand::OpenLatestClip),
         MENU_ID_OPEN_CLIPS_FOLDER => Some(TrayCommand::OpenClipsFolder),
         MENU_ID_QUIT => Some(TrayCommand::Quit),
         _ => None,
@@ -400,6 +407,10 @@ mod tests {
         assert_eq!(
             menu_id_to_command(MENU_ID_OPEN_APP),
             Some(TrayCommand::OpenApp)
+        );
+        assert_eq!(
+            menu_id_to_command(MENU_ID_OPEN_LATEST_CLIP),
+            Some(TrayCommand::OpenLatestClip)
         );
         assert_eq!(
             menu_id_to_command(MENU_ID_OPEN_CLIPS_FOLDER),

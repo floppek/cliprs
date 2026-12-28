@@ -12,9 +12,10 @@ pub mod traits;
 pub mod win_error;
 
 pub use config::{
-    AppConfig, AudioConfig, AudioTrackSettings, BufferConfig, CaptureConfig, EncoderConfig,
-    HotkeyConfig, NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition,
-    StorageEstimate, DEFAULT_NESTRIP_REDIRECT_PORT,
+    AppConfig, AudioConfig, AudioTrackSettings, BufferConfig, CaptureConfig,
+    EditorCompressionPreset, EditorExportMode, EditorPreferences, EncoderConfig, HotkeyConfig,
+    NestripAuthMode, NestripConfig, NestripServer, OverlayConfig, OverlayPosition, StorageEstimate,
+    DEFAULT_NESTRIP_REDIRECT_PORT,
 };
 pub use error::{ClipError, Result};
 pub use ffmpeg::{find_ffmpeg, find_ffprobe, force_english_locale};
@@ -26,6 +27,14 @@ pub use media::{
     EncoderPreference, MediaPacket, PixelFormat, QualityPreset, ResolutionPreset, VideoCodec,
 };
 pub use metadata::{AudioTrackInfo, ClipMetadata};
+pub use storage::{
+    build_screenshot_path, build_screenshot_path_with_stamp, clean_orphaned_cache,
+    clean_orphaned_cache_in, clear_cache, clear_cache_in, clip_cache_key, default_cache_root,
+    default_metadata_cache_dir, default_thumbnail_cache_dir, find_latest_completed_clip,
+    is_completed_clip_file, is_symlink_or_reparse_point, sanitize_filename_stem,
+    scan_storage_usage, scan_storage_usage_in, CacheCleanupReport, CacheClearScope,
+    StorageUsageReport,
+};
 pub use traits::{AudioCaptureBackend, AudioEncoder, CaptureBackend, VideoEncoder};
 #[cfg(target_os = "windows")]
 pub use win_error::{format_windows_error_en, format_windows_hresult_en};
@@ -54,6 +63,12 @@ mod tests {
         assert_send_sync::<NestripAuthMode>();
         assert_send_sync::<OverlayConfig>();
         assert_send_sync::<OverlayPosition>();
+        assert_send_sync::<EditorPreferences>();
+        assert_send_sync::<EditorCompressionPreset>();
+        assert_send_sync::<EditorExportMode>();
+        assert_send_sync::<StorageUsageReport>();
+        assert_send_sync::<CacheCleanupReport>();
+        assert_send_sync::<CacheClearScope>();
         assert_send_sync::<ClipMetadata>();
         assert_send_sync::<ClipError>();
     }

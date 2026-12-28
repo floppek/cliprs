@@ -21,8 +21,11 @@ pub use controls::{
 };
 pub use icons::{icon_widget, paint_icon, Icon};
 pub use surfaces::{
-    confirm_delete_modal, elevated_card, inset_card, overlay_pill, paint_image_outline,
-    rename_clip_modal, settings_divider, settings_group, settings_row, status_dot,
+    clip_info_modal, confirm_delete_modal, confirm_delete_modal_with_favorite,
+    container_label_for_path, elevated_card, format_clip_info_text, inset_card, overlay_pill,
+    paint_image_outline, paint_star_filled, redact_private_path, redact_usernames_in_text,
+    rename_clip_modal, settings_divider, settings_group, settings_row, status_dot, ClipInfoAction,
+    ClipInfoAudioTrack, ClipInfoData,
 };
 pub use timeline::{
     timeline_scrubber, TimelineDragMode, TimelineOutput, TimelineState, DEFAULT_MIN_TRIM_SPAN_SECS,
@@ -160,8 +163,38 @@ mod tests {
 
             // Modals
             assert_eq!(confirm_delete_modal(ui.ctx(), "clip_01.mp4"), None);
+            assert_eq!(
+                confirm_delete_modal_with_favorite(ui.ctx(), "clip_01.mp4", true),
+                None
+            );
             let mut rename_stem = "clip_01".to_string();
             assert_eq!(rename_clip_modal(ui.ctx(), &mut rename_stem, None), None);
+            let sample_info = ClipInfoData {
+                filename: "clip_01.mp4".to_string(),
+                game_name: Some("Valorant".to_string()),
+                recorded_at_label: "Dec 28, 2026 19:30".to_string(),
+                duration_secs: Some(30.0),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(60.0),
+                video_codec: Some("H.264".to_string()),
+                container: Some("MP4".to_string()),
+                average_bitrate_bps: Some(10_000_000),
+                file_size_bytes: 37_500_000,
+                file_path: std::path::PathBuf::from(
+                    "C:\\Users\\alice\\Videos\\cliprs\\clip_01.mp4",
+                ),
+                is_favorite: true,
+                audio_tracks: vec![ClipInfoAudioTrack {
+                    index: 1,
+                    name: "Game / System".to_string(),
+                    codec: "AAC".to_string(),
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    bitrate_bps: None,
+                }],
+            };
+            assert_eq!(clip_info_modal(ui.ctx(), &sample_info), None);
         });
 
         assert!(

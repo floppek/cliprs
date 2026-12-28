@@ -88,6 +88,27 @@ impl HevcPreview {
     }
 
     pub fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
+        self.next_frame_inner(None)
+    }
+
+    pub fn next_frame_at_or_after(
+        &mut self,
+        min_timestamp_secs: f64,
+    ) -> Result<Option<TimedPreviewFrame>> {
+        self.next_frame_inner(Some(min_timestamp_secs))
+    }
+
+    fn next_frame_inner(
+        &mut self,
+        min_timestamp_secs: Option<f64>,
+    ) -> Result<Option<TimedPreviewFrame>> {
+        if let Some(min_secs) = min_timestamp_secs {
+            let min_us = (min_secs * 1_000_000.0).max(0.0);
+            if min_us > self.next_us {
+                self.next_us = min_us;
+            }
+        }
+        let mut last_pre_start: Option<(Frame, i64)> = None;
         loop {
             match self.decoder.next_frame() {
                 Ok(frame) => {
@@ -96,6 +117,11 @@ impl HevcPreview {
                         .ok_or_else(|| ClipError::Editor("Missing HEVC timestamp".into()))?;
                     // Drop pre-roll and excess FPS before doing any colour conversion.
                     if (pts as f64) + 1.0 < self.next_us {
+                        if self.next_us <= self.start_secs * 1_000_000.0 + 1.0
+                            || min_timestamp_secs.is_some()
+                        {
+                            last_pre_start = Some((frame, pts));
+                        }
                         continue;
                     }
                     let period = 1_000_000.0 / self.fps;
@@ -109,7 +135,19 @@ impl HevcPreview {
                     }));
                 }
                 Err(rusty_h265::Error::Again) if !self.drained => {}
-                Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => return Ok(None),
+                Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => {
+                    // If `start_secs` was slightly past the final frame's PTS, return that final
+                    // frame once instead of dropping to empty playback or jumping to frame 0.
+                    if let Some((final_frame, pts)) = last_pre_start.take() {
+                        let period = 1_000_000.0 / self.fps;
+                        self.next_us = pts as f64 + period;
+                        return Ok(Some(TimedPreviewFrame {
+                            timestamp_secs: pts.max(0) as f64 / 1_000_000.0,
+                            frame: rgba(&final_frame, self.dimensions)?,
+                        }));
+                    }
+                    return Ok(None);
+                }
                 Err(e) => return Err(decode_error(e)),
             }
             let Some(sample) = self.mp4.video.samples.get(self.index) else {

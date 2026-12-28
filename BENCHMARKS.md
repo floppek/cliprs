@@ -1,5 +1,44 @@
 # cliprs Benchmarks
 
+## v0.3.8 development build · Windows x86-64
+
+### Background daemon comparison
+
+| Windows release | CPU across logical processors | Mean private memory | Peak sampled private memory | Binary size |
+| --- | ---: | ---: | ---: | ---: |
+| 0.3.7 | 0.253% | 83.48 MiB | 83.72 MiB | `20,008,448` B (`19.08 MiB`) |
+| 0.3.8 *(pre-NV12 build)* | 0.346% | 83.71 MiB | 83.77 MiB | `20,324,352` B (`19.38 MiB`) |
+
+Current packaged `dist/cliprs-v0.3.8-windows-x86_64.exe` (rebuilt with native `MFVideoFormat_NV12`, clock-aware frame skipping, and capture pacing/WGC stability fixes): **`20,335,104` B (`19.39 MiB`, `+326,656` B / `+0.31 MiB` vs `0.3.7`)**, SHA-256: `787b602d09a93d68620e67b593b21a8349195270bccacddb7157e6f56ef04225`.
+
+Each build ran once with a 6-second warm-up and a 15-second sample, using a generated 320×180 pattern at 30 FPS, software encoding, synthetic audio, and a 5-second replay buffer. The tray and global shortcuts were disabled. Memory was nearly identical (`+0.23 MiB` mean, `+0.05 MiB` peak). CPU measured slightly higher in this single short run (`0.346%` vs `0.253%`); a single synthetic sample cannot predict live gameplay performance. The 15-second background sample above was taken on the earlier pre-NV12 `v0.3.8` build (`20,324,352` B).
+
+```powershell
+./scripts/measure-background.ps1 -Executables 'dist/cliprs-v0.3.7-windows-x86_64.exe','dist/cliprs-v0.3.8-windows-x86_64.exe' -Seconds 15
+```
+
+### Editor high-motion playback decode (Windows Media Foundation `NV12` vs `RGB32`)
+
+Release-mode benchmark over 120 high-motion frames (`max_width = 960` preview output):
+
+| Clip | Before (`RGB32` + DSP + bilinear) | After (`NV12` + fused integer downscale) | Same-run bare `RGB32` `ReadSample` |
+| --- | ---: | ---: | ---: |
+| 1080p60 H.264 | 24.97 ms/f (40.1 fps) | **4.63 ms/f (216.2 fps)** (`NV12` read 2.53 ms + scale 2.10 ms) | 11.20 ms/f (89.3 fps) |
+| 1440p60 H.264 | 45.24 ms/f (22.1 fps) | **6.13 ms/f (163.1 fps)** (`NV12` read 4.34 ms + scale 1.79 ms) | 22.49 ms/f (44.5 fps) |
+| 1080p60 HEVC | 20.56 ms/f (48.6 fps) | **2.67 ms/f (374.7 fps)** (`NV12` read 1.95 ms + scale 0.72 ms) | 9.81 ms/f (101.9 fps) |
+
+Host load varied ~2× between the earlier `Before` run and the `After` run; against the same-run bare `RGB32` `ReadSample` baseline (excluding conversion and scaling), the full `NV12` decode+convert+scale pipeline is **2.4×–3.7× faster** and **2.7×–6.2× faster** than 60 fps real-time.
+
+### Capture pacing on 1440p @ 170 Hz (Windows `mf-h264-nvenc`, 5s `test-capture`)
+
+| Run | Before | After |
+| --- | --- | --- |
+| `DXGI @ 60` (`primary`) | `298` frames, **`58.71 fps`**, frame 0 delta `126.32 ms` | **`300` frames, `59.98 fps`**, `p50=16.64 ms`, `max=18.66 ms` (`r_frame_rate=60/1`) |
+| `WGC @ 240` (`testsrc2` 170 Hz) | `211` frames, `52.63 fps`, **`p50=17.68 ms`** | **`415` frames, `103.37 fps`, `p50=6.10 ms`** |
+| `WGC @ 60` (`testsrc2` 170 Hz) | `268` frames, `52.95 fps`, `r_frame_rate=57/1`, `p50=17.7 ms` | **`285–288` frames, `56.66–57.14 fps`, `r_frame_rate=120/1`** *(software `ffplay` desktop `testsrc2` triggers event-driven DWM updates below 100% refresh; direct in-process `WGC@60` measured `drops=0`)* |
+
+Full 60.0 fps WGC verification inside an actual GPU-rendered 144 Hz game requires live tester re-check.
+
 ## v0.3.7 development build · Windows x86-64
 
 The recording pipeline used to collect all buffer statistics, including a new list of active audio tracks, when it needed only the current byte count. The new path reads that count directly under the same read lock.

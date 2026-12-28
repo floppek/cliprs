@@ -164,8 +164,10 @@ pub fn timeline_scrubber(ui: &mut Ui, state: TimelineState<'_>) -> TimelineOutpu
                         *state.trim_in_secs = next_in;
                         out.trim_changed = true;
                     }
-                    *state.playhead_secs = next_in;
-                    out.playhead_changed = true;
+                    if (next_in - *state.playhead_secs).abs() > 1e-6 {
+                        *state.playhead_secs = next_in;
+                        out.playhead_changed = true;
+                    }
                 }
                 TimelineDragMode::OutHandle => {
                     let next_out = drag_trim_out(target_t, *state.trim_in_secs, duration, min_span);
@@ -173,8 +175,10 @@ pub fn timeline_scrubber(ui: &mut Ui, state: TimelineState<'_>) -> TimelineOutpu
                         *state.trim_out_secs = next_out;
                         out.trim_changed = true;
                     }
-                    *state.playhead_secs = next_out;
-                    out.playhead_changed = true;
+                    if (next_out - *state.playhead_secs).abs() > 1e-6 {
+                        *state.playhead_secs = next_out;
+                        out.playhead_changed = true;
+                    }
                 }
                 TimelineDragMode::Playhead | TimelineDragMode::None => {
                     let next_p = target_t.clamp(0.0, duration);
@@ -479,7 +483,7 @@ pub fn drag_trim_in(
                 break;
             }
         }
-        best.unwrap_or(0.0).clamp(0.0, max_in)
+        best.unwrap_or(keyframes[0]).clamp(0.0, max_in)
     } else {
         raw
     }
@@ -589,5 +593,116 @@ mod tests {
         assert_eq!(choose_ruler_step_secs(10.0, 600.0), 0.5);
         assert_eq!(choose_ruler_step_secs(30.0, 420.0), 2.0);
         assert_eq!(choose_ruler_step_secs(120.0, 420.0), 10.0);
+    }
+
+    #[test]
+    fn drag_trim_in_handles_non_zero_first_keyframe_and_tiny_clips() {
+        let kfs = [0.5, 2.5, 4.5];
+        // When raw < first keyframe, snap to first keyframe clamped inside max_in.
+        assert!((drag_trim_in(0.1, 4.5, 6.0, 0.2, true, &kfs) - 0.5).abs() < 1e-6);
+        // If max_in is smaller than the first keyframe, clamp safely to max_in.
+        assert!((drag_trim_in(0.1, 0.4, 6.0, 0.2, true, &kfs) - 0.2).abs() < 1e-6);
+        // Ultra-short clip shorter than default min_span clamps safely without NaN/inversion.
+        let tiny_in = drag_trim_in(0.5, 0.1, 0.1, 0.2, false, &[]);
+        let tiny_out = drag_trim_out(0.0, tiny_in, 0.1, 0.2);
+        assert!((tiny_in - 0.0).abs() < 1e-6);
+        assert!((tiny_out - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn timeline_clamped_handle_drag_does_not_spam_playhead_changed() {
+        let ctx = egui::Context::default();
+        let mut playhead = 0.0;
+        let mut trim_in = 0.0;
+        let mut trim_out = 10.0;
+        let mut drag_mode = TimelineDragMode::None;
+
+        let run_frame = |events: Vec<egui::Event>,
+                         playhead: &mut f64,
+                         trim_in: &mut f64,
+                         trim_out: &mut f64,
+                         drag_mode: &mut TimelineDragMode| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 100.0))),
+                events,
+                ..Default::default()
+            };
+            let mut result = TimelineOutput::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    result = timeline_scrubber(
+                        ui,
+                        TimelineState {
+                            id_salt: "clamp_test",
+                            duration_secs: 10.0,
+                            playhead_secs: playhead,
+                            trim_in_secs: trim_in,
+                            trim_out_secs: trim_out,
+                            keyframes_secs: &[0.0, 2.0, 4.0, 6.0, 8.0],
+                            snap_in_to_keyframe: false,
+                            min_span_secs: 0.2,
+                            drag_mode,
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            result
+        };
+
+        // Initial layout frame.
+        let _ = run_frame(
+            vec![],
+            &mut playhead,
+            &mut trim_in,
+            &mut trim_out,
+            &mut drag_mode,
+        );
+        // Grab In handle at left edge (x~10-20, y~35).
+        let start = Pos2::new(18.0, 35.0);
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut playhead,
+            &mut trim_in,
+            &mut trim_out,
+            &mut drag_mode,
+        );
+        // Drag further left past 0.0 -> already clamped at 0.0, should not spam playhead_changed.
+        let left_past = Pos2::new(-50.0, 35.0);
+        let out_drag = run_frame(
+            vec![egui::Event::PointerMoved(left_past)],
+            &mut playhead,
+            &mut trim_in,
+            &mut trim_out,
+            &mut drag_mode,
+        );
+        assert!(!out_drag.trim_changed);
+        assert!(!out_drag.playhead_changed);
+        assert_eq!(trim_in, 0.0);
+        assert_eq!(playhead, 0.0);
+
+        // Release ends drag cleanly.
+        let out_up = run_frame(
+            vec![egui::Event::PointerButton {
+                pos: left_past,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut playhead,
+            &mut trim_in,
+            &mut trim_out,
+            &mut drag_mode,
+        );
+        assert!(out_up.interaction_ended);
+        assert_eq!(drag_mode, TimelineDragMode::None);
     }
 }

@@ -16,6 +16,7 @@ use crate::nestrip::{credentials_path_for_config, NestripClient, NestripCredenti
 use crate::overlay::{show_desktop_overlay, OverlayNotification};
 use crate::pipeline::{PendingSave, RecordingPipeline};
 use crate::platform::{copy_file_to_clipboard, copy_text_to_clipboard, open_folder_selecting};
+use crate::single_instance::poll_open_latest_signal;
 use crate::tray::{pump_os_events, TrayCommand, TrayDaemon, TrayStatus};
 
 /// Configuration flags controlling how [`run_daemon`] executes.
@@ -171,27 +172,7 @@ pub fn run_daemon(
         // 1. Handle completed async MP4 saves without blocking live capture.
         in_flight_saves.retain(|save| match save.rx.try_recv() {
             Ok(Ok(report)) => {
-                tracing::info!(
-                    path = %report.output_path.display(),
-                    bytes = report.mux_stats.bytes_written,
-                    elapsed_ms = report.elapsed.as_millis() as u64,
-                    "replay clip saved"
-                );
-                if config.play_save_chime {
-                    play_save_chime();
-                }
-                if config.overlay.enabled {
-                    let notif = save.info.notification(&report);
-                    show_desktop_overlay(notif, &config.overlay);
-                }
-                if config.copy_path_on_save {
-                    if let Err(err) = copy_file_to_clipboard(&report.output_path) {
-                        tracing::warn!(error = %err, "failed to copy saved clip to clipboard");
-                    }
-                }
-                if config.nestrip.auto_upload {
-                    spawn_daemon_auto_upload(&report.output_path, &config, &config_path);
-                }
+                handle_completed_save(&report, &save.info, &config, &config_path);
                 false
             }
             Ok(Err(err)) => {
@@ -277,24 +258,24 @@ pub fn run_daemon(
                     }
                     TrayCommand::OpenApp => {
                         tracing::info!("Open Cliprs requested from tray; handing off to GUI");
-                        if let Ok(exe) = std::env::current_exe() {
-                            let mut cmd = std::process::Command::new(exe);
-                            cmd.arg("--handoff");
-                            if config_path != AppConfig::default_config_path() {
-                                cmd.arg("--config").arg(&config_path);
-                            }
-                            match cmd.spawn() {
-                                Ok(_) => {
-                                    should_quit = true;
-                                    break;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "failed to launch GUI from tray daemon"
-                                    );
-                                }
-                            }
+                        if spawn_gui_handoff(&config_path, false) {
+                            should_quit = true;
+                            break;
+                        }
+                    }
+                    TrayCommand::OpenLatestClip => {
+                        tracing::info!(
+                            "Open latest clip requested from tray; waiting for pending saves before GUI handoff"
+                        );
+                        drain_in_flight_saves(
+                            &mut in_flight_saves,
+                            &config,
+                            &config_path,
+                            Duration::from_secs(10),
+                        );
+                        if spawn_gui_handoff(&config_path, true) {
+                            should_quit = true;
+                            break;
                         }
                     }
                     TrayCommand::OpenClipsFolder => {
@@ -314,45 +295,83 @@ pub fn run_daemon(
             }
         }
 
+        // 3b. Handle external `--open-latest` cross-process signal while daemon owns the lock.
+        if !should_quit && poll_open_latest_signal() {
+            tracing::info!(
+                "Open latest clip signal received; waiting for pending saves before GUI handoff"
+            );
+            drain_in_flight_saves(
+                &mut in_flight_saves,
+                &config,
+                &config_path,
+                Duration::from_secs(10),
+            );
+            if spawn_gui_handoff(&config_path, true) {
+                should_quit = true;
+            }
+        }
+
         // 4. Process global hotkey events.
-        if let Some(ref mut mgr) = hotkeys {
-            while let Some(action) = mgr.poll_action() {
-                tracing::info!(action = ?action, "global hotkey triggered");
-                match action {
-                    HotkeyAction::SaveClip => {
-                        trigger_save_clip(&pipeline, &mut in_flight_saves, &config, None);
-                    }
-                    HotkeyAction::QuickSaveA | HotkeyAction::QuickSaveB => {
-                        trigger_save_clip(
-                            &pipeline,
-                            &mut in_flight_saves,
-                            &config,
-                            Some(usize::from(action == HotkeyAction::QuickSaveB)),
-                        );
-                    }
-                    HotkeyAction::ToggleRecording => {
-                        toggle_recording(&mut pipeline, &mut user_paused, &config);
-                        if !user_paused {
-                            last_recovery_attempt = None;
+        if !should_quit {
+            if let Some(ref mut mgr) = hotkeys {
+                while let Some(action) = mgr.poll_action() {
+                    tracing::info!(action = ?action, "global hotkey triggered");
+                    match action {
+                        HotkeyAction::SaveClip => {
+                            trigger_save_clip(&pipeline, &mut in_flight_saves, &config, None);
                         }
-                    }
-                    HotkeyAction::ToggleMicMute => {
-                        config.audio.microphone.muted = !config.audio.microphone.muted;
-                        pipeline.set_track_muted(
-                            AudioTrackKind::Microphone,
-                            config.audio.microphone.muted,
-                        );
-                        tracing::info!(
-                            muted = config.audio.microphone.muted,
-                            "toggled microphone mute state"
-                        );
-                    }
-                    HotkeyAction::OpenLibrary => {
-                        if let Err(err) = std::fs::create_dir_all(&config.output_dir) {
-                            tracing::warn!(error = %err, "failed to ensure output_dir exists");
+                        HotkeyAction::QuickSaveA | HotkeyAction::QuickSaveB => {
+                            trigger_save_clip(
+                                &pipeline,
+                                &mut in_flight_saves,
+                                &config,
+                                Some(usize::from(action == HotkeyAction::QuickSaveB)),
+                            );
                         }
-                        if let Err(err) = open_folder_selecting(&config.output_dir) {
-                            tracing::warn!(error = %err, "failed to open clip library folder");
+                        HotkeyAction::ToggleRecording => {
+                            toggle_recording(&mut pipeline, &mut user_paused, &config);
+                            if !user_paused {
+                                last_recovery_attempt = None;
+                            }
+                        }
+                        HotkeyAction::ToggleMicMute => {
+                            config.audio.microphone.muted = !config.audio.microphone.muted;
+                            pipeline.set_track_muted(
+                                AudioTrackKind::Microphone,
+                                config.audio.microphone.muted,
+                            );
+                            tracing::info!(
+                                muted = config.audio.microphone.muted,
+                                "toggled microphone mute state"
+                            );
+                        }
+                        HotkeyAction::OpenLibrary => {
+                            if let Err(err) = std::fs::create_dir_all(&config.output_dir) {
+                                tracing::warn!(error = %err, "failed to ensure output_dir exists");
+                            }
+                            if let Err(err) = open_folder_selecting(&config.output_dir) {
+                                tracing::warn!(error = %err, "failed to open clip library folder");
+                            }
+                        }
+                        HotkeyAction::OpenLatestClip => {
+                            tracing::info!(
+                                "Open latest clip hotkey triggered; waiting for pending saves before GUI handoff"
+                            );
+                            drain_in_flight_saves(
+                                &mut in_flight_saves,
+                                &config,
+                                &config_path,
+                                Duration::from_secs(10),
+                            );
+                            if spawn_gui_handoff(&config_path, true) {
+                                should_quit = true;
+                                break;
+                            }
+                        }
+                        HotkeyAction::SaveScreenshot => {
+                            tracing::debug!(
+                                "SaveScreenshot hotkey ignored while running headless tray daemon"
+                            );
                         }
                     }
                 }
@@ -405,11 +424,12 @@ pub fn run_daemon(
     }
 
     // Drain any in-flight clip saves before shutting down cleanly.
-    for PendingSave { rx, .. } in in_flight_saves {
-        if let Ok(Ok(report)) = rx.recv_timeout(Duration::from_secs(10)) {
-            tracing::info!(path = %report.output_path.display(), "finished pending clip export");
-        }
-    }
+    drain_in_flight_saves(
+        &mut in_flight_saves,
+        &config,
+        &config_path,
+        Duration::from_secs(10),
+    );
 
     if let Some(ref mut det) = autodetector {
         det.stop();
@@ -420,6 +440,84 @@ pub fn run_daemon(
     pipeline.stop()?;
     tracing::info!("cliprs daemon stopped cleanly");
     Ok(())
+}
+
+fn handle_completed_save(
+    report: &cliprs_buffer::ExportReport,
+    info: &crate::pipeline::SaveInfo,
+    config: &AppConfig,
+    config_path: &Path,
+) {
+    tracing::info!(
+        path = %report.output_path.display(),
+        bytes = report.mux_stats.bytes_written,
+        elapsed_ms = report.elapsed.as_millis() as u64,
+        "replay clip saved"
+    );
+    if config.play_save_chime {
+        play_save_chime();
+    }
+    if config.overlay.enabled {
+        let notif = info.notification(report);
+        show_desktop_overlay(notif, &config.overlay);
+    }
+    if config.copy_path_on_save {
+        if let Err(err) = copy_file_to_clipboard(&report.output_path) {
+            tracing::warn!(error = %err, "failed to copy saved clip to clipboard");
+        }
+    }
+    if config.nestrip.auto_upload {
+        spawn_daemon_auto_upload(&report.output_path, config, config_path);
+    }
+}
+
+fn drain_in_flight_saves(
+    in_flight: &mut Vec<PendingSave>,
+    config: &AppConfig,
+    config_path: &Path,
+    timeout: Duration,
+) {
+    for PendingSave { rx, info } in in_flight.drain(..) {
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(report)) => {
+                handle_completed_save(&report, &info, config, config_path);
+            }
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "pending clip save failed during drain");
+                if config.overlay.enabled {
+                    show_desktop_overlay(
+                        OverlayNotification::error(err.to_string()),
+                        &config.overlay,
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "timed out or disconnected waiting for pending clip save");
+            }
+        }
+    }
+}
+
+fn spawn_gui_handoff(config_path: &Path, open_latest: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::warn!("failed to determine current executable path for GUI handoff");
+        return false;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--handoff");
+    if open_latest {
+        cmd.arg("--open-latest");
+    }
+    if config_path != AppConfig::default_config_path() {
+        cmd.arg("--config").arg(config_path);
+    }
+    match cmd.spawn() {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(error = %err, open_latest, "failed to launch GUI from tray daemon");
+            false
+        }
+    }
 }
 
 fn spawn_daemon_auto_upload(clip_path: &Path, config: &AppConfig, config_path: &Path) {

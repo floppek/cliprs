@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Version v0.3.7](https://img.shields.io/badge/version-v0.3.7-blue)](https://github.com/floppek/cliprs/releases/latest)
+[![Latest Release v0.3.8](https://img.shields.io/badge/release-v0.3.8-blue)](https://github.com/floppek/cliprs/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -21,8 +21,8 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 Grab the latest published build from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/latest):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.7-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.7-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.8-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.8-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >
@@ -80,9 +80,25 @@ All global shortcuts can be rebound in **Settings → Hotkeys**:
 | Pause / resume buffer | `Alt+F9` | `Alt+F9` |
 | Mute / unmute mic | `Alt+M` | `Alt+M` |
 | Open Library | `Alt+F11` | `Alt+F11` |
+| Open latest clip *(optional, unbound)* | `Ctrl+Shift+F8` *(suggested)* | `Ctrl+Shift+F8` *(suggested)* |
+| Save screenshot *(optional, unbound)* | User-configured | User-configured |
 | Play / pause preview | `Space` | `Space` |
+| Undo / Redo (Editor) | `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | `Cmd+Z` / `Cmd+Shift+Z` |
+| Toggle favorite (Editor) | `F` | `F` |
+| Clip information (Editor) | `Ctrl+I` | `Cmd+I` |
 
 ---
+
+## New in v0.3.8
+
+- **Playback & seeking fixes** — eliminated stale/out-of-order frames, premature clock start before first decoded frame, proactive short-loop jumps, Windows MF B-frame `elst` PTS offset, VFR frame dropping, near-EOF truncation, and 1440p/4K conversion overhead (verified against synthetic frame-numbered H.264, HEVC, and WebM test clips).
+- **Screenshots from clips** — save the current frame at full original resolution as a timestamped PNG (or copy to clipboard) from the Editor camera menu or configurable shortcut, with an **Open folder** notification.
+- **Per-clip Undo & Redo** — lightweight 100-entry editor history with drag coalescing and text-input-safe shortcuts.
+- **Open latest clip** — tray command, optional global shortcut, and `cliprs --open-latest` handoff that waits for in-flight saves to finish without opening `.part` files or interrupting the replay buffer.
+- **Cache management** — Settings → Storage displays clip/cache/free-space usage with safe async cleanup (refuses symlinks, junctions, and out-of-root paths) and metadata rebuild.
+- **Improved favorites** — star toggle directly on Library thumbnails, favorites count badge, Editor star button + `F` shortcut, and stronger delete warning for favorites.
+- **Editor preferences** — debounced persistence for export mode, compression preset, keyframe snapping, loop selection, and preview master volume without restarting capture, plus **Reset editor preferences**.
+- **Clip information panel** — shared modal from Library or Editor (`Ctrl+I` / `Cmd+I`) showing MP4/WebM technical metadata with default path/username redaction on copy.
 
 ## New in v0.3.7
 
@@ -119,7 +135,7 @@ cargo test --workspace
 cargo build --release -p cliprs
 
 # macOS (.app + .dmg)
-./scripts/bundle-macos.sh --dmg --tag v0.3.7
+./scripts/bundle-macos.sh --dmg --tag v0.3.8
 ```
 
 </details>
@@ -128,7 +144,7 @@ cargo build --release -p cliprs
 <summary><b>CLI Commands</b></summary>
 
 ```bash
-cliprs                        # Launch GUI (--minimized to start in tray)
+cliprs                        # Launch GUI (--minimized to start in tray; --open-latest to open newest clip)
 cliprs daemon                 # Headless background daemon
 cliprs info                   # Inspect GPUs, encoders, monitors, audio devices
 cliprs test-capture --target test --seconds 5 --window 5 --out test.mp4

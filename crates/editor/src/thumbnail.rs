@@ -24,35 +24,28 @@ pub struct PreviewFrame {
     pub rgba: Vec<u8>,
 }
 
-/// Extract a single video frame at `timestamp_secs` (scaled down to fit `max_width` if wider)
-/// and save it atomically as a PNG thumbnail at `output_png`.
-pub fn extract_thumbnail(
-    video_path: &Path,
-    output_png: &Path,
-    timestamp_secs: f64,
-    max_width: u32,
-) -> Result<PathBuf> {
-    let frame = extract_preview_frame_rgba(video_path, timestamp_secs, max_width)?;
-
+/// Atomically write an already-decoded [`PreviewFrame`] to `output_png` as a PNG image.
+pub fn save_frame_png(frame: &PreviewFrame, output_png: &Path) -> Result<PathBuf> {
     if let Some(parent) = output_png.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
 
-    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba).ok_or_else(|| {
-        ClipError::Editor(format!(
-            "RGBA buffer length mismatch for {}x{} thumbnail",
-            frame.width, frame.height
-        ))
-    })?;
+    let img =
+        RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone()).ok_or_else(|| {
+            ClipError::Editor(format!(
+                "RGBA buffer length mismatch for {}x{} image",
+                frame.width, frame.height
+            ))
+        })?;
 
     let part_path = temp_part_png_path(output_png);
     let write_res = (|| -> Result<()> {
         let file = File::create(&part_path)?;
         let mut writer = BufWriter::new(file);
         img.write_to(&mut writer, ImageFormat::Png)
-            .map_err(|e| ClipError::Editor(format!("failed to encode thumbnail PNG: {e}")))?;
+            .map_err(|e| ClipError::Editor(format!("failed to encode PNG: {e}")))?;
         writer.flush()?;
         Ok(())
     })();
@@ -72,6 +65,41 @@ pub fn extract_thumbnail(
     }
 }
 
+/// Extract a single video frame at `timestamp_secs` at the video's original display resolution
+/// (no downscale) and save it atomically as a PNG screenshot at `output_png`.
+pub fn save_screenshot_png(
+    video_path: &Path,
+    output_png: &Path,
+    timestamp_secs: f64,
+) -> Result<PathBuf> {
+    let frame = extract_full_resolution_frame_rgba(video_path, timestamp_secs)?;
+    save_frame_png(&frame, output_png)
+}
+
+/// Extract a single video frame at `timestamp_secs` at the video's exact original display
+/// resolution (zero downscaling), suitable for full-resolution screenshots and clipboard copy.
+///
+/// Uses Windows Media Foundation -> built-in `rusty_h265` (for HEVC) -> FFmpeg on Windows,
+/// and FFmpeg on macOS/Linux. Handles paused/near-EOF/final-frame timestamps accurately.
+pub fn extract_full_resolution_frame_rgba(
+    video_path: &Path,
+    timestamp_secs: f64,
+) -> Result<PreviewFrame> {
+    extract_preview_frame_rgba_impl(video_path, timestamp_secs, None)
+}
+
+/// Extract a single video frame at `timestamp_secs` (scaled down to fit `max_width` if wider)
+/// and save it atomically as a PNG thumbnail at `output_png`.
+pub fn extract_thumbnail(
+    video_path: &Path,
+    output_png: &Path,
+    timestamp_secs: f64,
+    max_width: u32,
+) -> Result<PathBuf> {
+    let frame = extract_preview_frame_rgba(video_path, timestamp_secs, max_width)?;
+    save_frame_png(&frame, output_png)
+}
+
 /// Decode a single video frame at `timestamp_secs` as tightly packed RGBA8 pixels,
 /// scaled proportionally so `width <= max_width` (never upscaling).
 pub fn extract_preview_frame_rgba(
@@ -79,14 +107,22 @@ pub fn extract_preview_frame_rgba(
     timestamp_secs: f64,
     max_width: u32,
 ) -> Result<PreviewFrame> {
-    if !timestamp_secs.is_finite() || timestamp_secs < 0.0 {
-        return Err(ClipError::InvalidArgument(format!(
-            "thumbnail timestamp_secs must be finite and >= 0.0, got {timestamp_secs}"
-        )));
-    }
     if max_width < 2 {
         return Err(ClipError::InvalidArgument(format!(
             "thumbnail max_width must be >= 2, got {max_width}"
+        )));
+    }
+    extract_preview_frame_rgba_impl(video_path, timestamp_secs, Some(max_width))
+}
+
+fn extract_preview_frame_rgba_impl(
+    video_path: &Path,
+    timestamp_secs: f64,
+    max_width: Option<u32>,
+) -> Result<PreviewFrame> {
+    if !timestamp_secs.is_finite() || timestamp_secs < 0.0 {
+        return Err(ClipError::InvalidArgument(format!(
+            "thumbnail timestamp_secs must be finite and >= 0.0, got {timestamp_secs}"
         )));
     }
     if !video_path.exists() {
@@ -96,14 +132,11 @@ pub fn extract_preview_frame_rgba(
         )));
     }
 
-    // Clamp seek timestamp slightly before EOF using our fast pure-Rust prober so seeking
-    // at or past the end of a clip lands cleanly on a valid frame.
+    // Clamp seek timestamp strictly to `duration_secs` (not `duration - 0.05`, which cut off the
+    // final 1-3 frames on 30/60fps clips when taking screenshots or pausing at EOF).
     let probe = probe_clip(video_path);
     let seek_secs = match &probe {
-        Ok(probe) if probe.duration_secs > 0.0 => {
-            let max_seek = (probe.duration_secs - 0.05).max(0.0);
-            timestamp_secs.min(max_seek)
-        }
+        Ok(probe) if probe.duration_secs > 0.0 => timestamp_secs.min(probe.duration_secs),
         _ => timestamp_secs,
     };
 
@@ -119,15 +152,32 @@ pub fn extract_preview_frame_rgba(
                         .as_ref()
                         .is_ok_and(|p| p.video_codec == cliprs_common::VideoCodec::Hevc) =>
                 {
+                    let hevc_max_w = max_width.unwrap_or(u32::MAX);
                     let builtin = (|| -> Result<PreviewFrame> {
-                        let first =
-                            crate::hevc::HevcPreview::open(video_path, seek_secs, max_width, 30.0)?
-                                .next_frame()?;
+                        let first = crate::hevc::HevcPreview::open(
+                            video_path, seek_secs, hevc_max_w, 30.0,
+                        )?
+                        .next_frame()?;
                         let chosen = match first {
                             Some(frame) => Some(frame),
                             None if seek_secs > 0.0 => {
-                                crate::hevc::HevcPreview::open(video_path, 0.0, max_width, 30.0)?
+                                // Step back near EOF before ever falling back to 0.0.
+                                let fallback_ts = (seek_secs - 0.5).max(0.0);
+                                let step_back = crate::hevc::HevcPreview::open(
+                                    video_path,
+                                    fallback_ts,
+                                    hevc_max_w,
+                                    30.0,
+                                )?
+                                .next_frame()?;
+                                if step_back.is_some() {
+                                    step_back
+                                } else {
+                                    crate::hevc::HevcPreview::open(
+                                        video_path, 0.0, hevc_max_w, 30.0,
+                                    )?
                                     .next_frame()?
+                                }
                             }
                             None => None,
                         };
@@ -260,7 +310,7 @@ pub(crate) fn bgrx_to_rgba_top_down(
 fn extract_preview_windows_mf(
     video_path: &Path,
     timestamp_secs: f64,
-    max_width: u32,
+    max_width: Option<u32>,
 ) -> Result<PreviewFrame> {
     use image::imageops::{resize, FilterType};
     use windows::Win32::Media::MediaFoundation::{
@@ -269,6 +319,7 @@ fn extract_preview_windows_mf(
         MFVideoFormat_RGB32, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
         MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
         MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -304,6 +355,10 @@ fn extract_preview_windows_mf(
         )?;
 
     let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    unsafe {
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(video_stream, true)?;
+    }
     let rgb_type: IMFMediaType = unsafe { MFCreateMediaType() }?;
     unsafe {
         rgb_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -427,9 +482,12 @@ fn extract_preview_windows_mf(
         }
     };
 
+    let mf_ts_offset_hns = crate::demux::video_elst_media_start_hns(video_path);
+
     let decode_at = |seek_secs: f64| -> Result<Option<(u32, u32, Vec<u8>)>> {
         let target_hns = secs_to_hns(seek_secs);
-        let seek_pos = PROPVARIANT::from(target_hns);
+        let mf_target_hns = target_hns.saturating_add(mf_ts_offset_hns);
+        let seek_pos = PROPVARIANT::from(mf_target_hns);
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos) };
 
         let mut cur_type = unsafe { reader.GetCurrentMediaType(video_stream) }?;
@@ -441,9 +499,14 @@ fn extract_preview_windows_mf(
             .unwrap_or((coded_w * 4) as i32);
 
         // `SetCurrentPosition` snaps to the nearest preceding keyframe; advance within the
-        // GOP until `sample_ts_hns >= target_hns` (bounded so scrubbing stays responsive).
-        const MAX_GOP_ADVANCE_FRAMES: usize = 240;
+        // GOP until `timeline_ts_hns >= target_hns`. Keep a generous bound (1800 frames = 30s @ 60fps)
+        // so long-GOP clips still land on the exact requested frame instead of stopping early.
+        const MAX_GOP_ADVANCE_FRAMES: usize = 1800;
+        // 0.5 µs rounding tolerance prevents IEEE-754 float timestamps from skipping an exact frame.
+        const TS_EPSILON_HNS: i64 = 5;
         let mut chosen_sample: Option<IMFSample> = None;
+        let mut eff_offset_hns = mf_ts_offset_hns;
+        let mut checked_offset = eff_offset_hns == 0;
 
         for _ in 0..MAX_GOP_ADVANCE_FRAMES {
             let mut flags = 0u32;
@@ -460,6 +523,12 @@ fn extract_preview_windows_mf(
                 )
             }?;
 
+            if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                return Err(ClipError::Editor(
+                    "IMFSourceReader reported a decode error while seeking frame".to_string(),
+                ));
+            }
+
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
                 cur_type = unsafe { reader.GetCurrentMediaType(video_stream) }?;
                 let dims = unpack_u64(unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }?);
@@ -472,8 +541,15 @@ fn extract_preview_windows_mf(
             }
 
             if let Some(s) = sample {
+                if !checked_offset {
+                    checked_offset = true;
+                    if sample_ts_hns + TS_EPSILON_HNS < eff_offset_hns {
+                        eff_offset_hns = 0;
+                    }
+                }
+                let timeline_ts_hns = sample_ts_hns.saturating_sub(eff_offset_hns).max(0);
                 chosen_sample = Some(s);
-                if target_hns == 0 || sample_ts_hns >= target_hns {
+                if target_hns == 0 || timeline_ts_hns + TS_EPSILON_HNS >= target_hns {
                     break;
                 }
             }
@@ -494,12 +570,30 @@ fn extract_preview_windows_mf(
 
     let decoded = match decode_at(timestamp_secs)? {
         Some(frame) => frame,
-        None if timestamp_secs > 0.0 => decode_at(0.0)?.ok_or_else(|| {
-            ClipError::Editor(format!(
-                "no decodable video frames found in '{}'",
-                video_path.display()
-            ))
-        })?,
+        None if timestamp_secs > 0.0 => {
+            // If `SetCurrentPosition` landed past the final frame near EOF, walk backward
+            // incrementally so we return the actual final frame rather than jumping to 0.0.
+            let mut found = None;
+            for back in [0.10, 0.35, 1.0, 2.5] {
+                let retry_ts = (timestamp_secs - back).max(0.0);
+                if let Some(frame) = decode_at(retry_ts)? {
+                    found = Some(frame);
+                    break;
+                }
+                if retry_ts == 0.0 {
+                    break;
+                }
+            }
+            match found {
+                Some(frame) => frame,
+                None => decode_at(0.0)?.ok_or_else(|| {
+                    ClipError::Editor(format!(
+                        "no decodable video frames found in '{}'",
+                        video_path.display()
+                    ))
+                })?,
+            }
+        }
         None => {
             return Err(ClipError::Editor(format!(
                 "no decodable video frames found in '{}'",
@@ -509,6 +603,13 @@ fn extract_preview_windows_mf(
     };
 
     let (width, height, rgba) = decoded;
+    let Some(max_width) = max_width else {
+        return Ok(PreviewFrame {
+            width,
+            height,
+            rgba,
+        });
+    };
     if width <= max_width {
         return Ok(PreviewFrame {
             width,
@@ -539,7 +640,7 @@ fn extract_preview_windows_mf(
 fn extract_preview_ffmpeg(
     video_path: &Path,
     timestamp_secs: f64,
-    max_width: u32,
+    max_width: Option<u32>,
 ) -> Result<PreviewFrame> {
     use std::process::Command;
 
@@ -550,8 +651,7 @@ fn extract_preview_ffmpeg(
         )
     })?;
 
-    let run_decode = |seek_secs: f64| -> Result<Vec<u8>> {
-        let scale_filter = format!("scale='min({max_width},iw)':-2");
+    let run_decode = |seek_secs: Option<f64>, sseof_secs: Option<f64>| -> Result<Vec<u8>> {
         let mut cmd = Command::new(&ffmpeg);
         cliprs_common::force_english_locale(&mut cmd);
         #[cfg(target_os = "windows")]
@@ -560,23 +660,29 @@ fn extract_preview_ffmpeg(
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        cmd.args(["-v", "error"]);
+        if let Some(eof_back) = sseof_secs {
+            cmd.arg("-sseof").arg(format!("-{eof_back:.6}"));
+        } else if let Some(seek) = seek_secs {
+            cmd.arg("-ss").arg(format!("{seek:.6}"));
+        }
+        cmd.arg("-i").arg(video_path);
+        // When recovering a near-EOF seek via `-sseof`, `-update 1` concatenates every frame
+        // into stdout pipes (so PNG decoders read the FIRST frame at `-sseof` instead of the
+        // LAST). Reversing the short trailing slice and taking `-frames:v 1` emits the exact
+        // final frame cleanly over `pipe:1` with zero temporary files.
+        let vf = match (sseof_secs.is_some(), max_width) {
+            (true, Some(max_w)) => Some(format!("reverse,scale='min({max_w},iw)':-2")),
+            (true, None) => Some("reverse".to_string()),
+            (false, Some(max_w)) => Some(format!("scale='min({max_w},iw)':-2")),
+            (false, None) => None,
+        };
+        cmd.args(["-frames:v", "1"]);
+        if let Some(filter) = vf {
+            cmd.args(["-vf", &filter]);
+        }
         let output = cmd
-            .args(["-v", "error"])
-            .arg("-ss")
-            .arg(format!("{seek_secs:.6}"))
-            .arg("-i")
-            .arg(video_path)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                &scale_filter,
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ])
+            .args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"])
             .output()
             .map_err(|e| {
                 ClipError::Editor(format!(
@@ -595,9 +701,19 @@ fn extract_preview_ffmpeg(
         Ok(output.stdout)
     };
 
-    let mut png_bytes = run_decode(timestamp_secs)?;
+    let mut png_bytes = run_decode(Some(timestamp_secs), None)?;
     if png_bytes.is_empty() && timestamp_secs > 0.0 {
-        png_bytes = run_decode(0.0)?;
+        // When seeking near or past the final frame timestamp, `-ss` yields 0 frames;
+        // extract the actual final frame via `-sseof` instead of jumping back to frame 0.
+        for back in [0.25, 1.0, 2.5] {
+            png_bytes = run_decode(None, Some(back))?;
+            if !png_bytes.is_empty() {
+                break;
+            }
+        }
+    }
+    if png_bytes.is_empty() && timestamp_secs > 0.0 {
+        png_bytes = run_decode(Some(0.0), None)?;
     }
     if png_bytes.is_empty() {
         return Err(ClipError::Editor(format!(

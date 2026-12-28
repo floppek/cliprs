@@ -50,10 +50,10 @@ use crate::windows::detector::{
 use crate::windows::WinRtGuard;
 
 /// Number of frame buffers held inside WGC's `Direct3D11CaptureFramePool`.
-const WGC_FRAME_POOL_BUFFERS: i32 = 2;
+const WGC_FRAME_POOL_BUFFERS: i32 = 3;
 /// Bounded output queue depth between the WGC callback thread and the encoder thread.
 /// Oldest frame is evicted on overflow so WGC never blocks or stalls the compositor.
-const FRAME_CHANNEL_CAPACITY: usize = 3;
+const FRAME_CHANNEL_CAPACITY: usize = 6;
 
 /// RAII closer ensuring every acquired `Direct3D11CaptureFrame` returns its slot to the
 /// WGC frame pool immediately on all exit paths.
@@ -350,6 +350,16 @@ impl CaptureBackend for WgcCaptureBackend {
             tracing::debug!(
                 error = %err,
                 "SetIsBorderRequired not supported on this Windows build"
+            );
+        }
+        // Request unthrottled WGC frame delivery so high-refresh displays (144/165/170/240 Hz)
+        // don't quantize down to ~56â€“57 fps before `FrameRateLimiter` runs.
+        if let Err(err) =
+            session.SetMinUpdateInterval(windows::Foundation::TimeSpan { duration: 0 })
+        {
+            tracing::debug!(
+                error = %err,
+                "SetMinUpdateInterval not supported on this Windows build"
             );
         }
         rollback.session = Some(session);

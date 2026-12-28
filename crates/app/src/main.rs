@@ -10,7 +10,8 @@ use clap::Parser;
 use cliprs::cli::{Cli, Command};
 use cliprs::logging::{init_logging, install_panic_hook, log_file_path, show_fatal_error_dialog};
 use cliprs::single_instance::{
-    acquire_single_instance, acquire_single_instance_with_wait, SingleInstanceResult,
+    acquire_single_instance, acquire_single_instance_with_wait,
+    signal_open_latest_to_running_instance, SingleInstanceResult,
 };
 
 fn main() -> ExitCode {
@@ -53,6 +54,14 @@ fn main() -> ExitCode {
         match res {
             Ok(SingleInstanceResult::Primary(guard)) => Some(guard),
             Ok(SingleInstanceResult::AlreadyRunning) => {
+                if cli.open_latest {
+                    if let Err(err) = signal_open_latest_to_running_instance() {
+                        tracing::warn!(
+                            error = %err,
+                            "could not signal running cliprs instance to open latest clip"
+                        );
+                    }
+                }
                 tracing::info!("cliprs is already running; exiting duplicate launch cleanly");
                 return ExitCode::SUCCESS;
             }
@@ -110,7 +119,7 @@ where
         };
 
         match text {
-            "--minimized" | "--handoff" => continue,
+            "--minimized" | "--handoff" | "--open-latest" => continue,
             "--config" | "-c" => {
                 // Skip the paired config path argument (if missing, let clap print usage).
                 if iter.next().is_none() {
@@ -188,8 +197,19 @@ mod tests {
         assert!(!should_attach_parent_console(Vec::<&str>::new()));
         assert!(!should_attach_parent_console(["--minimized"]));
         assert!(!should_attach_parent_console(["--handoff"]));
+        assert!(!should_attach_parent_console(["--open-latest"]));
+        assert!(!should_attach_parent_console([
+            "--handoff",
+            "--open-latest"
+        ]));
         assert!(!should_attach_parent_console(["--minimized", "--handoff"]));
         assert!(!should_attach_parent_console(["--config", "custom.toml"]));
+        assert!(!should_attach_parent_console([
+            "--config",
+            "custom.toml",
+            "--handoff",
+            "--open-latest"
+        ]));
         assert!(!should_attach_parent_console([
             "-c",
             "custom.toml",

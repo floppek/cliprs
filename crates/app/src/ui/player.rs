@@ -1,21 +1,26 @@
 //! Built-in clip preview player, custom-painted timeline trimmer with keyframe snapping,
 //! compact multi-track audio mixer, and one-click export / Discord compression bar.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
-use cliprs_common::{AudioTrackInfo, AudioTrackKind, ClipError, Result, VideoCodec};
+use cliprs_common::storage::build_screenshot_path;
+use cliprs_common::{
+    AudioTrackInfo, AudioTrackKind, ClipError, EditorCompressionPreset, EditorExportMode,
+    EditorPreferences, Result, VideoCodec,
+};
 use cliprs_editor::{
     calculate_compression_plan, compress_for_target, decode_clip_audio_tracks,
-    extract_preview_frame_rgba, trim_clip, CompressOptions, CompressReport, CompressionPlan,
-    CompressionTarget, ContinuousVideoDecoder, DecodedAudioTracks, TrimOptions, TrimReport,
-    DISCORD_FREE_TARGET_MB, DISCORD_NITRO_BASIC_TARGET_MB,
+    extract_full_resolution_frame_rgba, extract_preview_frame_rgba, save_frame_png, trim_clip,
+    CompressOptions, CompressReport, CompressionPlan, CompressionTarget, ContinuousVideoDecoder,
+    DecodedAudioTracks, TrimOptions, TrimReport, DISCORD_FREE_TARGET_MB,
 };
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 use egui::{
     Align, Align2, Color32, ColorImage, Context, CursorIcon, Frame, Image, Key, Label, Layout,
     Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextureHandle,
@@ -24,7 +29,7 @@ use egui::{
 use parking_lot::{Condvar, Mutex};
 
 use crate::audio_playback::LiveAudioPreview;
-use crate::platform::{copy_file_to_clipboard, open_folder_selecting};
+use crate::platform::{copy_file_to_clipboard, copy_image_to_clipboard, open_folder_selecting};
 use crate::ui::components::{self, Icon, TimelineDragMode, TimelineState};
 use crate::ui::library::LibraryClip;
 use crate::ui::theme::{
@@ -38,6 +43,19 @@ use crate::ui::theme::{
 
 /// Minimum allowed selection length on the trim timeline (seconds).
 pub const MIN_TRIM_SPAN_SECS: f64 = 0.2;
+
+/// Maximum undo history entries retained per clip (lightweight state only, zero video frames).
+pub const MAX_UNDO_HISTORY: usize = 100;
+
+/// Debounce interval before emitting [`EditorEvent::SaveEditorPreferences`] so slider drags
+/// never spam `config.toml` writes.
+const PREF_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+
+/// Maximum wait time for the first streamed frame before falling back to wall-clock advance.
+const PLAYBACK_BUFFER_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Presentation lead tolerance (~half a 60fps frame) keeping smooth sequential playback.
+const PRESENT_TOLERANCE_SECS: f64 = 0.009;
 
 /// Fixed height of the unified top contextual header bar.
 const TOP_BAR_HEIGHT: f32 = 56.0;
@@ -57,9 +75,6 @@ const PLAYBACK_DECODE_STEP_SECS: f64 = 0.08;
 
 /// Minimum timestamp delta when scrubbing manually so dragging feels immediate without thrashing.
 const SCRUB_DECODE_STEP_SECS: f64 = 0.03;
-
-/// Target size in MiB for the middle compression preset (25 MB).
-const DISCORD_MID_TARGET_MB: f64 = 25.0;
 
 /// Per-track audio mixing control state for the currently opened clip.
 #[derive(Debug, Clone)]
@@ -84,37 +99,115 @@ impl TrackMixerState {
     }
 }
 
-/// Target-size presets exposed in the inline compression options strip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompressPreset {
-    DiscordFree,
-    Target25Mb,
-    DiscordNitro,
+fn preset_button_label(preset: EditorCompressionPreset) -> &'static str {
+    match preset {
+        EditorCompressionPreset::DiscordFree => "Compress <10 MB",
+        EditorCompressionPreset::Target25Mb => "Compress 25 MB",
+        EditorCompressionPreset::DiscordNitro => "Compress 48 MB",
+    }
 }
 
-impl CompressPreset {
-    fn target_mb(self) -> f64 {
-        match self {
-            Self::DiscordFree => DISCORD_FREE_TARGET_MB,
-            Self::Target25Mb => DISCORD_MID_TARGET_MB,
-            Self::DiscordNitro => DISCORD_NITRO_BASIC_TARGET_MB,
+fn preset_compact_button_label(preset: EditorCompressionPreset) -> &'static str {
+    match preset {
+        EditorCompressionPreset::DiscordFree => "<10 MB",
+        EditorCompressionPreset::Target25Mb => "25 MB",
+        EditorCompressionPreset::DiscordNitro => "48 MB",
+    }
+}
+
+/// Lightweight reversible snapshot of per-clip editor adjustments (ZERO decoded video frames).
+#[derive(Debug, Clone, PartialEq)]
+struct EditorSnapshot {
+    trim_in_secs: f64,
+    trim_out_secs: f64,
+    snap_in_to_keyframe: bool,
+    loop_selection: bool,
+    master_volume_pct: f32,
+    compress_preset: EditorCompressionPreset,
+    custom_target_mb: Option<f64>,
+    target_mb: f64,
+    export_mode: EditorExportMode,
+    compress_use_trim: bool,
+    compress_mix_audio: bool,
+    /// `(track_id, muted, volume_pct)` per audio track.
+    tracks: Vec<(u8, bool, f32)>,
+}
+
+/// Bounded per-clip undo/redo history with continuous-drag coalescing.
+#[derive(Debug, Default)]
+struct EditorHistory {
+    undo: VecDeque<EditorSnapshot>,
+    redo: Vec<EditorSnapshot>,
+    active_drag_snapshot: Option<EditorSnapshot>,
+}
+
+impl EditorHistory {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.active_drag_snapshot = None;
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    #[cfg(test)]
+    fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[cfg(test)]
+    fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    fn push_change(&mut self, before: EditorSnapshot, after: &EditorSnapshot) {
+        if before == *after {
+            return;
+        }
+        self.redo.clear();
+        if self.undo.len() >= MAX_UNDO_HISTORY {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(before);
+    }
+
+    fn begin_drag(&mut self, current: EditorSnapshot) {
+        if self.active_drag_snapshot.is_none() {
+            self.active_drag_snapshot = Some(current);
         }
     }
 
-    fn button_label(self) -> &'static str {
-        match self {
-            Self::DiscordFree => "Compress <10 MB",
-            Self::Target25Mb => "Compress 25 MB",
-            Self::DiscordNitro => "Compress 48 MB",
+    fn commit_drag(&mut self, current: &EditorSnapshot) {
+        if let Some(before) = self.active_drag_snapshot.take() {
+            self.push_change(before, current);
         }
     }
 
-    fn compact_button_label(self) -> &'static str {
-        match self {
-            Self::DiscordFree => "<10 MB",
-            Self::Target25Mb => "25 MB",
-            Self::DiscordNitro => "48 MB",
+    fn undo(&mut self, current: EditorSnapshot) -> Option<EditorSnapshot> {
+        self.active_drag_snapshot = None;
+        let prev = self.undo.pop_back()?;
+        self.redo.push(current);
+        Some(prev)
+    }
+
+    fn redo(&mut self, current: EditorSnapshot) -> Option<EditorSnapshot> {
+        self.active_drag_snapshot = None;
+        let next = self.redo.pop()?;
+        if self.undo.len() >= MAX_UNDO_HISTORY {
+            self.undo.pop_front();
         }
+        self.undo.push_back(current);
+        Some(next)
     }
 }
 
@@ -123,15 +216,51 @@ impl CompressPreset {
 pub enum EditorEvent {
     ToastInfo(String),
     ToastSuccess(String),
+    ToastSuccessWithFolder {
+        message: String,
+        folder_target: PathBuf,
+    },
     ToastError(String),
     ClipExported(PathBuf),
     UploadToNestrip(PathBuf),
-    RenameClip { old_path: PathBuf, new_stem: String },
+    RenameClip {
+        old_path: PathBuf,
+        new_stem: String,
+    },
+    ToggleFavorite(PathBuf),
+    OpenClipInfo(PathBuf),
+    SaveEditorPreferences(EditorPreferences),
     GoToLibrary,
     OpenLatestClip,
 }
 
+#[derive(Debug, Clone)]
+enum ScreenshotAction {
+    SavePng {
+        screenshots_dir: PathBuf,
+        source_stem: String,
+    },
+    CopyClipboard,
+}
+
+enum ScreenshotDone {
+    Saved {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+    },
+    Copied {
+        width: u32,
+        height: u32,
+    },
+}
+
+struct ActiveScreenshotJob {
+    rx: Receiver<Result<ScreenshotDone>>,
+}
+
 struct DecodeRequest {
+    generation: u64,
     request_id: u64,
     clip_path: PathBuf,
     timestamp_secs: f64,
@@ -140,6 +269,7 @@ struct DecodeRequest {
 }
 
 struct DecodedPreview {
+    generation: u64,
     request_id: u64,
     clip_path: PathBuf,
     timestamp_secs: f64,
@@ -148,9 +278,11 @@ struct DecodedPreview {
 
 /// Single-slot latest-request coalescing frame decoder worker.
 ///
-/// Overwriting `pending` ensures scrubbing the timeline never builds a decode backlog.
+/// Overwriting `pending` ensures scrubbing the timeline never builds a decode backlog, and
+/// `min_valid_generation` lets the worker skip stale queued requests immediately.
 struct PreviewDecoderWorker {
     pending: Arc<(Mutex<Option<DecodeRequest>>, Condvar)>,
+    min_valid_generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     result_rx: Receiver<DecodedPreview>,
     next_id: AtomicU64,
@@ -160,21 +292,29 @@ struct PreviewDecoderWorker {
 impl PreviewDecoderWorker {
     fn new() -> Self {
         let pending = Arc::new((Mutex::new(None::<DecodeRequest>), Condvar::new()));
+        let min_valid_generation = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (result_tx, result_rx) = unbounded::<DecodedPreview>();
 
         let worker_pending = Arc::clone(&pending);
+        let worker_min_gen = Arc::clone(&min_valid_generation);
         let worker_shutdown = Arc::clone(&shutdown);
 
         let handle = thread::Builder::new()
             .name("cliprs-preview".to_string())
             .spawn(move || {
-                run_preview_decoder_loop(worker_pending, worker_shutdown, result_tx);
+                run_preview_decoder_loop(
+                    worker_pending,
+                    worker_min_gen,
+                    worker_shutdown,
+                    result_tx,
+                );
             })
             .ok();
 
         Self {
             pending,
+            min_valid_generation,
             shutdown,
             result_rx,
             next_id: AtomicU64::new(1),
@@ -182,11 +322,25 @@ impl PreviewDecoderWorker {
         }
     }
 
-    fn request(&self, clip_path: PathBuf, timestamp_secs: f64, ctx: Context) -> u64 {
+    fn cancel_pending(&self, new_min_generation: u64) {
+        self.min_valid_generation
+            .store(new_min_generation, Ordering::Release);
+        let (lock, _) = &*self.pending;
+        *lock.lock() = None;
+    }
+
+    fn request(
+        &self,
+        generation: u64,
+        clip_path: PathBuf,
+        timestamp_secs: f64,
+        ctx: Context,
+    ) -> u64 {
         let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (lock, cvar) = &*self.pending;
         let mut slot = lock.lock();
         *slot = Some(DecodeRequest {
+            generation,
             request_id,
             clip_path,
             timestamp_secs,
@@ -217,6 +371,7 @@ impl Drop for PreviewDecoderWorker {
 
 fn run_preview_decoder_loop(
     pending: Arc<(Mutex<Option<DecodeRequest>>, Condvar)>,
+    min_valid_generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     result_tx: Sender<DecodedPreview>,
 ) {
@@ -237,6 +392,10 @@ fn run_preview_decoder_loop(
             continue;
         };
 
+        if req.generation < min_valid_generation.load(Ordering::Acquire) {
+            continue;
+        }
+
         let image = extract_preview_frame_rgba(&req.clip_path, req.timestamp_secs, req.max_width)
             .map(|frame| {
                 ColorImage::from_rgba_unmultiplied(
@@ -245,7 +404,13 @@ fn run_preview_decoder_loop(
                 )
             });
 
+        // Skip sending if superseded while decoding.
+        if req.generation < min_valid_generation.load(Ordering::Acquire) {
+            continue;
+        }
+
         let _ = result_tx.send(DecodedPreview {
+            generation: req.generation,
             request_id: req.request_id,
             clip_path: req.clip_path,
             timestamp_secs: req.timestamp_secs,
@@ -272,13 +437,29 @@ struct AudioDecodeResult {
     result: Result<DecodedAudioTracks>,
 }
 
+enum StreamCommand {
+    Start {
+        generation: u64,
+        clip_path: PathBuf,
+        start_secs: f64,
+        ctx: Context,
+    },
+    Stop,
+}
+
 enum StreamedVideoFrame {
     Frame {
+        generation: u64,
         timestamp_secs: f64,
         image: ColorImage,
     },
-    Eof,
-    Error(String),
+    Eof {
+        generation: u64,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
 }
 
 /// Shared atomic playback window parameters updated live while streaming video.
@@ -286,6 +467,8 @@ struct PlaybackStreamParams {
     trim_in_us: AtomicU64,
     trim_out_us: AtomicU64,
     loop_selection: AtomicBool,
+    playhead_us: AtomicU64,
+    is_buffering: AtomicBool,
 }
 
 impl PlaybackStreamParams {
@@ -294,6 +477,8 @@ impl PlaybackStreamParams {
             trim_in_us: AtomicU64::new(secs_to_micros(trim_in_secs)),
             trim_out_us: AtomicU64::new(secs_to_micros(trim_out_secs)),
             loop_selection: AtomicBool::new(loop_selection),
+            playhead_us: AtomicU64::new(0),
+            is_buffering: AtomicBool::new(true),
         }
     }
 
@@ -305,16 +490,22 @@ impl PlaybackStreamParams {
         self.loop_selection.store(loop_selection, Ordering::Release);
     }
 
-    fn trim_in_secs(&self) -> f64 {
-        self.trim_in_us.load(Ordering::Acquire) as f64 / 1_000_000.0
+    fn update_playhead(&self, playhead_secs: f64, is_buffering: bool) {
+        self.playhead_us
+            .store(secs_to_micros(playhead_secs), Ordering::Release);
+        self.is_buffering.store(is_buffering, Ordering::Release);
     }
 
     fn trim_out_secs(&self) -> f64 {
         self.trim_out_us.load(Ordering::Acquire) as f64 / 1_000_000.0
     }
 
-    fn loop_selection(&self) -> bool {
-        self.loop_selection.load(Ordering::Acquire)
+    fn playhead_secs(&self) -> f64 {
+        self.playhead_us.load(Ordering::Acquire) as f64 / 1_000_000.0
+    }
+
+    fn is_buffering(&self) -> bool {
+        self.is_buffering.load(Ordering::Acquire)
     }
 }
 
@@ -326,64 +517,111 @@ fn secs_to_micros(secs: f64) -> u64 {
     }
 }
 
-/// Dedicated background streaming video worker backed by [`ContinuousVideoDecoder`].
+/// Persistent single-thread streaming video worker backed by [`ContinuousVideoDecoder`].
 ///
-/// Drops its bounded receiver BEFORE joining the worker thread so shutdown never blocks even
-/// when the lookahead queue is full.
+/// Uses a coalesced command slot and monotonic `active_generation` counter so seeking, pausing,
+/// looping, switching clips, or closing clips NEVER blocks the UI thread on `JoinHandle::join`,
+/// NEVER leaks decoder threads, and strictly discards frames from superseded generations.
 struct ContinuousPlaybackWorker {
-    stop: Arc<AtomicBool>,
+    cmd_slot: Arc<(Mutex<Option<StreamCommand>>, Condvar)>,
+    active_generation: Arc<AtomicU64>,
     params: Arc<PlaybackStreamParams>,
-    rx: Option<Receiver<StreamedVideoFrame>>,
-    queued: Option<(f64, ColorImage)>,
-    awaiting_loop_wrap: bool,
+    shutdown: Arc<AtomicBool>,
+    rx: Receiver<StreamedVideoFrame>,
+    queued: Option<(u64, f64, ColorImage)>,
+    current_generation: u64,
     failed: bool,
     eof: bool,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ContinuousPlaybackWorker {
+    fn new() -> Self {
+        let cmd_slot = Arc::new((Mutex::new(None::<StreamCommand>), Condvar::new()));
+        let active_generation = Arc::new(AtomicU64::new(0));
+        let params = Arc::new(PlaybackStreamParams::new(0.0, 0.0, false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = bounded::<StreamedVideoFrame>(PLAYBACK_STREAM_BUFFER_FRAMES);
+
+        Self {
+            cmd_slot,
+            active_generation,
+            params,
+            shutdown,
+            rx,
+            queued: None,
+            current_generation: 0,
+            failed: false,
+            eof: false,
+            handle: None,
+        }
+    }
+
+    fn ensure_thread_started(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+        let (tx, rx) = bounded::<StreamedVideoFrame>(PLAYBACK_STREAM_BUFFER_FRAMES);
+        self.rx = rx;
+        let cmd_slot = Arc::clone(&self.cmd_slot);
+        let active_gen = Arc::clone(&self.active_generation);
+        let params = Arc::clone(&self.params);
+        let shutdown = Arc::clone(&self.shutdown);
+        self.handle = thread::Builder::new()
+            .name("cliprs-playback".to_string())
+            .spawn(move || {
+                run_persistent_playback_loop(cmd_slot, active_gen, params, shutdown, tx);
+            })
+            .ok();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start(
+        &mut self,
+        generation: u64,
         clip_path: PathBuf,
         start_secs: f64,
         trim_in_secs: f64,
         trim_out_secs: f64,
         loop_selection: bool,
         ctx: Context,
-    ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let params = Arc::new(PlaybackStreamParams::new(
-            trim_in_secs,
-            trim_out_secs,
-            loop_selection,
-        ));
-        let (tx, rx) = bounded::<StreamedVideoFrame>(PLAYBACK_STREAM_BUFFER_FRAMES);
+    ) {
+        self.ensure_thread_started();
+        self.current_generation = generation;
+        self.queued = None;
+        self.failed = self.handle.is_none();
+        self.eof = false;
+        self.params
+            .update(trim_in_secs, trim_out_secs, loop_selection);
+        self.params.update_playhead(start_secs.max(0.0), true);
+        self.active_generation.store(generation, Ordering::Release);
 
-        let worker_stop = Arc::clone(&stop);
-        let worker_params = Arc::clone(&params);
-        let handle = thread::Builder::new()
-            .name("cliprs-playback".to_string())
-            .spawn(move || {
-                run_continuous_playback_loop(
-                    clip_path,
-                    start_secs.max(0.0),
-                    worker_stop,
-                    worker_params,
-                    tx,
-                    ctx,
-                );
-            })
-            .ok();
+        // Drain any stale frames already sitting in the channel so the worker never stalls on full.
+        while self.rx.try_recv().is_ok() {}
 
-        Self {
-            stop,
-            params,
-            rx: Some(rx),
-            queued: None,
-            awaiting_loop_wrap: false,
-            failed: handle.is_none(),
-            eof: false,
-            handle,
-        }
+        let (lock, cvar) = &*self.cmd_slot;
+        let mut slot = lock.lock();
+        *slot = Some(StreamCommand::Start {
+            generation,
+            clip_path,
+            start_secs: start_secs.max(0.0),
+            ctx,
+        });
+        cvar.notify_one();
+    }
+
+    fn stop(&mut self, next_invalidating_generation: u64) {
+        self.current_generation = next_invalidating_generation;
+        self.queued = None;
+        self.eof = false;
+        self.failed = false;
+        self.active_generation
+            .store(next_invalidating_generation, Ordering::Release);
+        let (lock, cvar) = &*self.cmd_slot;
+        let mut slot = lock.lock();
+        *slot = Some(StreamCommand::Stop);
+        cvar.notify_one();
+        while self.rx.try_recv().is_ok() {}
     }
 
     fn update_params(&self, trim_in_secs: f64, trim_out_secs: f64, loop_selection: bool) {
@@ -391,74 +629,86 @@ impl ContinuousPlaybackWorker {
             .update(trim_in_secs, trim_out_secs, loop_selection);
     }
 
-    /// Pop the latest decoded frame whose presentation timestamp is due at `target_ts`.
+    fn update_playhead(&self, playhead_secs: f64, is_buffering: bool) {
+        self.params.update_playhead(playhead_secs, is_buffering);
+    }
+
+    /// Pop the latest decoded frame matching `expected_gen` whose presentation timestamp is due.
+    ///
+    /// When `accept_first_for_buffering` is `true`, immediately returns the very first frame for
+    /// `expected_gen` so playback clocking begins locked to actual decoded video.
     fn poll_frame_for_timestamp(
         &mut self,
+        expected_gen: u64,
         target_ts: f64,
-        wrapped_backward: bool,
+        accept_first_for_buffering: bool,
+        min_frame_ts: Option<f64>,
     ) -> Option<(f64, ColorImage)> {
         if self.failed {
             return None;
         }
 
-        if wrapped_backward {
-            self.awaiting_loop_wrap = true;
-            self.queued = None;
-        }
-
-        // Presentation lead tolerance (~half a 60fps frame) keeps 1080p60 playback silky smooth.
-        const PRESENT_TOLERANCE_SECS: f64 = 0.009;
-
         let mut best: Option<(f64, ColorImage)> = None;
 
-        // First inspect any buffered lookahead frame.
-        if let Some((q_ts, _)) = self.queued.as_ref() {
-            if self.awaiting_loop_wrap && *q_ts > target_ts + 0.35 {
+        // First inspect any buffered lookahead frame from the active generation.
+        if let Some((q_gen, q_ts, _)) = self.queued.as_ref() {
+            if *q_gen != expected_gen {
                 self.queued = None;
-            } else if *q_ts <= target_ts + PRESENT_TOLERANCE_SECS {
-                self.awaiting_loop_wrap = false;
-                best = self.queued.take();
+            } else if accept_first_for_buffering || *q_ts <= target_ts + PRESENT_TOLERANCE_SECS {
+                if let Some((_, ts, img)) = self.queued.take() {
+                    if accept_first_for_buffering || min_frame_ts.is_none_or(|m| ts + 1e-4 >= m) {
+                        best = Some((ts, img));
+                        if accept_first_for_buffering {
+                            return best;
+                        }
+                    }
+                }
             } else {
                 // Future frame isn't due yet — wait until playhead reaches it.
                 return None;
             }
         }
 
-        let Some(ref rx) = self.rx else {
-            return best;
-        };
-
         loop {
-            match rx.try_recv() {
+            match self.rx.try_recv() {
                 Ok(StreamedVideoFrame::Frame {
+                    generation,
                     timestamp_secs,
                     image,
                 }) => {
-                    // After a loop wrap, discard any trailing pre-wrap frames still in the pipe.
-                    if self.awaiting_loop_wrap {
-                        if timestamp_secs > target_ts + 0.35 {
-                            continue;
-                        }
-                        self.awaiting_loop_wrap = false;
+                    if generation != expected_gen {
+                        continue;
+                    }
+                    if accept_first_for_buffering {
+                        return Some((timestamp_secs, image));
                     }
                     if timestamp_secs <= target_ts + PRESENT_TOLERANCE_SECS {
-                        best = Some((timestamp_secs, image));
+                        if min_frame_ts.is_none_or(|m| timestamp_secs + 1e-4 >= m) {
+                            best = Some((timestamp_secs, image));
+                        }
                     } else {
-                        self.queued = Some((timestamp_secs, image));
+                        self.queued = Some((generation, timestamp_secs, image));
                         break;
                     }
                 }
-                Ok(StreamedVideoFrame::Eof) => {
-                    self.eof = true;
-                    break;
+                Ok(StreamedVideoFrame::Eof { generation }) => {
+                    if generation == expected_gen {
+                        self.eof = true;
+                        break;
+                    }
                 }
-                Ok(StreamedVideoFrame::Error(err)) => {
-                    tracing::debug!(
-                        error = %err,
-                        "continuous video decoder failed; falling back to single-frame preview"
-                    );
-                    self.failed = true;
-                    break;
+                Ok(StreamedVideoFrame::Error {
+                    generation,
+                    message,
+                }) => {
+                    if generation == expected_gen {
+                        tracing::debug!(
+                            error = %message,
+                            "continuous video decoder failed; falling back to single-frame preview"
+                        );
+                        self.failed = true;
+                        break;
+                    }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -474,105 +724,218 @@ impl ContinuousPlaybackWorker {
 
 impl Drop for ContinuousPlaybackWorker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Dropping `rx` before joining immediately unblocks any blocked `tx.send(...)`.
-        self.rx.take();
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.active_generation.fetch_add(1, Ordering::SeqCst);
+        let (lock, cvar) = &*self.cmd_slot;
+        *lock.lock() = Some(StreamCommand::Stop);
+        cvar.notify_all();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_continuous_playback_loop(
-    clip_path: PathBuf,
-    initial_start_secs: f64,
-    stop: Arc<AtomicBool>,
-    params: Arc<PlaybackStreamParams>,
-    tx: Sender<StreamedVideoFrame>,
-    ctx: Context,
-) {
-    let mut current_start = initial_start_secs;
+fn send_frame_interruptible(
+    tx: &Sender<StreamedVideoFrame>,
+    mut msg: StreamedVideoFrame,
+    generation: u64,
+    active_generation: &AtomicU64,
+    shutdown: &AtomicBool,
+) -> bool {
+    loop {
+        if shutdown.load(Ordering::Acquire)
+            || active_generation.load(Ordering::Acquire) != generation
+        {
+            return false;
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(returned)) => {
+                msg = returned;
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
 
-    'stream_pass: loop {
-        if stop.load(Ordering::Acquire) {
-            return;
+fn run_persistent_playback_loop(
+    cmd_slot: Arc<(Mutex<Option<StreamCommand>>, Condvar)>,
+    active_generation: Arc<AtomicU64>,
+    params: Arc<PlaybackStreamParams>,
+    shutdown: Arc<AtomicBool>,
+    tx: Sender<StreamedVideoFrame>,
+) {
+    let (lock, cvar) = &*cmd_slot;
+    loop {
+        let cmd = {
+            let mut slot = lock.lock();
+            while slot.is_none() && !shutdown.load(Ordering::Acquire) {
+                cvar.wait(&mut slot);
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            slot.take()
+        };
+
+        let Some(StreamCommand::Start {
+            generation,
+            clip_path,
+            start_secs,
+            ctx,
+        }) = cmd
+        else {
+            continue;
+        };
+
+        if active_generation.load(Ordering::Acquire) != generation
+            || shutdown.load(Ordering::Acquire)
+        {
+            continue;
         }
 
         let mut decoder = match ContinuousVideoDecoder::open(
             &clip_path,
-            current_start,
+            start_secs,
             PREVIEW_MAX_WIDTH,
             PLAYBACK_STREAM_FPS,
         ) {
             Ok(dec) => dec,
             Err(err) => {
-                let _ = tx.send(StreamedVideoFrame::Error(err.to_string()));
-                ctx.request_repaint();
-                return;
+                if active_generation.load(Ordering::Acquire) == generation {
+                    let _ = send_frame_interruptible(
+                        &tx,
+                        StreamedVideoFrame::Error {
+                            generation,
+                            message: err.to_string(),
+                        },
+                        generation,
+                        &active_generation,
+                        &shutdown,
+                    );
+                    ctx.request_repaint();
+                }
+                continue;
             }
         };
 
-        let mut emitted_in_pass = 0usize;
-        while !stop.load(Ordering::Acquire) {
-            match decoder.next_frame() {
+        let (out_w, out_h) = decoder.dimensions();
+        tracing::info!(
+            backend = decoder.backend_name(),
+            width = out_w,
+            height = out_h,
+            fps = decoder.effective_fps(),
+            start_secs,
+            path = %clip_path.display(),
+            "continuous video preview stream opened"
+        );
+
+        let mut emitted_any = false;
+        while !shutdown.load(Ordering::Acquire)
+            && active_generation.load(Ordering::Acquire) == generation
+        {
+            // When decoding lags behind the live playback clock, skip overdue frames BEFORE
+            // color conversion, downscaling, or ColorImage allocation.
+            let next = if emitted_any && !params.is_buffering() {
+                let target_ts = (params.playhead_secs() - 0.015).max(0.0);
+                decoder.next_frame_at_or_after(target_ts)
+            } else {
+                decoder.next_frame()
+            };
+            match next {
                 Ok(Some(timed)) => {
+                    if active_generation.load(Ordering::Acquire) != generation {
+                        break;
+                    }
                     let trim_out = params.trim_out_secs();
                     if trim_out > 0.0 && timed.timestamp_secs > trim_out + 0.035 {
-                        if params.loop_selection() && emitted_in_pass > 0 {
-                            current_start = params.trim_in_secs();
-                            continue 'stream_pass;
-                        }
-                        let _ = tx.send(StreamedVideoFrame::Eof);
+                        let _ = send_frame_interruptible(
+                            &tx,
+                            StreamedVideoFrame::Eof { generation },
+                            generation,
+                            &active_generation,
+                            &shutdown,
+                        );
                         ctx.request_repaint();
-                        return;
+                        break;
                     }
 
                     let img = ColorImage::from_rgba_unmultiplied(
                         [timed.frame.width as usize, timed.frame.height as usize],
                         &timed.frame.rgba,
                     );
-                    emitted_in_pass += 1;
-                    if tx
-                        .send(StreamedVideoFrame::Frame {
+                    if !send_frame_interruptible(
+                        &tx,
+                        StreamedVideoFrame::Frame {
+                            generation,
                             timestamp_secs: timed.timestamp_secs,
                             image: img,
-                        })
-                        .is_err()
-                    {
-                        return;
+                        },
+                        generation,
+                        &active_generation,
+                        &shutdown,
+                    ) {
+                        break;
                     }
+                    emitted_any = true;
                     ctx.request_repaint();
                 }
                 Ok(None) => {
-                    if params.loop_selection() && emitted_in_pass > 0 {
-                        current_start = params.trim_in_secs();
-                        continue 'stream_pass;
-                    }
-                    let _ = tx.send(StreamedVideoFrame::Eof);
+                    let _ = send_frame_interruptible(
+                        &tx,
+                        StreamedVideoFrame::Eof { generation },
+                        generation,
+                        &active_generation,
+                        &shutdown,
+                    );
                     ctx.request_repaint();
-                    return;
+                    break;
                 }
                 Err(err) => {
-                    let _ = tx.send(StreamedVideoFrame::Error(err.to_string()));
+                    let _ = send_frame_interruptible(
+                        &tx,
+                        StreamedVideoFrame::Error {
+                            generation,
+                            message: err.to_string(),
+                        },
+                        generation,
+                        &active_generation,
+                        &shutdown,
+                    );
                     ctx.request_repaint();
-                    return;
+                    break;
                 }
             }
         }
-        return;
+        // `decoder` is dropped immediately here, releasing file handles before waiting for next command.
     }
 }
 
 /// Interactive clip player, trimmer, audio mixer, and export controller.
 pub struct ClipEditor {
     clip: Option<LibraryClip>,
+    is_current_favorite: bool,
+    screenshots_dir: Option<PathBuf>,
+    save_screenshot_hotkey: Option<String>,
     preview_texture: Option<TextureHandle>,
     preview_timestamp_secs: f64,
     preview_error: Option<String>,
     last_requested_ts: Option<f64>,
     last_request_id: u64,
     min_valid_request_id: u64,
+    last_displayed_request_id: u64,
+    /// Monotonic counter invalidated on every seek, pause, play start, loop wrap, trim drag
+    /// boundary, clip switch, or close so stale async decode results are ALWAYS discarded.
+    seek_generation: u64,
+    /// Monotonic counter identifying the active continuous playback stream pass.
+    stream_generation: u64,
     is_playing: bool,
+    /// `true` after Play / Seek-while-playing / Loop wrap until the first frame of the active
+    /// `stream_generation` arrives (prevents timeline/audio advancing over a frozen preview).
+    playback_buffering: bool,
+    buffering_started_at: Option<Instant>,
+    audio_started_for_pass: bool,
     resume_playback_after_scrub: bool,
     last_play_tick: Option<Instant>,
     playhead_secs: f64,
@@ -580,20 +943,29 @@ pub struct ClipEditor {
     trim_out_secs: f64,
     snap_in_to_keyframe: bool,
     loop_selection: bool,
+    master_volume_pct: f32,
     drag_mode: TimelineDragMode,
     tracks: Vec<TrackMixerState>,
-    compress_preset: CompressPreset,
+    compress_preset: EditorCompressionPreset,
+    custom_target_mb: Option<f64>,
     target_mb: f64,
+    export_mode: EditorExportMode,
     compress_use_trim: bool,
     compress_mix_audio: bool,
     show_compress_options: bool,
+    show_screenshot_menu: bool,
+    prefs_dirty_since: Option<Instant>,
     pending_rename: Option<(PathBuf, String)>,
+    history: EditorHistory,
+    active_track_drag_snapshot: Option<EditorSnapshot>,
+    active_master_drag_snapshot: Option<EditorSnapshot>,
     decoder: PreviewDecoderWorker,
-    playback_stream: Option<ContinuousPlaybackWorker>,
+    playback_worker: ContinuousPlaybackWorker,
     audio_preview: LiveAudioPreview,
     audio_decode_gen: u64,
     audio_decode_tx: Sender<AudioDecodeResult>,
     audio_decode_rx: Receiver<AudioDecodeResult>,
+    active_screenshot: Option<ActiveScreenshotJob>,
     active_compress: Option<ActiveCompressJob>,
     active_trim: Option<ActiveTrimJob>,
 }
@@ -601,42 +973,218 @@ pub struct ClipEditor {
 impl ClipEditor {
     pub fn new() -> Self {
         let (audio_decode_tx, audio_decode_rx) = unbounded();
+        let default_prefs = EditorPreferences::default();
         Self {
             clip: None,
+            is_current_favorite: false,
+            screenshots_dir: None,
+            save_screenshot_hotkey: None,
             preview_texture: None,
             preview_timestamp_secs: 0.0,
             preview_error: None,
             last_requested_ts: None,
             last_request_id: 0,
             min_valid_request_id: 0,
+            last_displayed_request_id: 0,
+            seek_generation: 0,
+            stream_generation: 0,
             is_playing: false,
+            playback_buffering: false,
+            buffering_started_at: None,
+            audio_started_for_pass: false,
             resume_playback_after_scrub: false,
             last_play_tick: None,
             playhead_secs: 0.0,
             trim_in_secs: 0.0,
             trim_out_secs: 0.0,
-            snap_in_to_keyframe: true,
-            loop_selection: false,
+            snap_in_to_keyframe: default_prefs.keyframe_snapping,
+            loop_selection: default_prefs.loop_selection,
+            master_volume_pct: default_prefs.preview_volume_pct,
             drag_mode: TimelineDragMode::None,
             tracks: Vec::new(),
-            compress_preset: CompressPreset::DiscordFree,
-            target_mb: DISCORD_FREE_TARGET_MB,
+            compress_preset: default_prefs.compression_preset,
+            custom_target_mb: default_prefs.custom_target_mb,
+            target_mb: default_prefs.effective_target_mb(),
+            export_mode: default_prefs.export_mode,
             compress_use_trim: true,
             compress_mix_audio: true,
             show_compress_options: false,
+            show_screenshot_menu: false,
+            prefs_dirty_since: None,
             pending_rename: None,
+            history: EditorHistory::new(),
+            active_track_drag_snapshot: None,
+            active_master_drag_snapshot: None,
             decoder: PreviewDecoderWorker::new(),
-            playback_stream: None,
+            playback_worker: ContinuousPlaybackWorker::new(),
             audio_preview: LiveAudioPreview::new(),
             audio_decode_gen: 0,
             audio_decode_tx,
             audio_decode_rx,
+            active_screenshot: None,
             active_compress: None,
             active_trim: None,
         }
     }
 
-    /// Returns `true` when clip preview playback is actively running.
+    /// Apply persisted [`EditorPreferences`] (compression preset, export mode, keyframe snapping,
+    /// loop selection, preview master volume). Does NOT carry over temporary trim positions or
+    /// per-track mute states.
+    pub fn apply_preferences(&mut self, prefs: &EditorPreferences) {
+        self.compress_preset = prefs.compression_preset;
+        self.custom_target_mb = prefs.custom_target_mb;
+        self.target_mb = prefs.effective_target_mb();
+        self.export_mode = prefs.export_mode;
+        self.snap_in_to_keyframe = prefs.keyframe_snapping;
+        self.loop_selection = prefs.loop_selection;
+        self.master_volume_pct = if prefs.preview_volume_pct.is_finite() {
+            prefs.preview_volume_pct.clamp(0.0, 200.0)
+        } else {
+            100.0
+        };
+        self.prefs_dirty_since = None;
+        self.sync_audio_params();
+    }
+
+    /// Snapshot the current persistent editor preferences.
+    pub fn current_preferences(&self) -> EditorPreferences {
+        EditorPreferences {
+            compression_preset: self.compress_preset,
+            custom_target_mb: self.custom_target_mb,
+            export_mode: self.export_mode,
+            keyframe_snapping: self.snap_in_to_keyframe,
+            loop_selection: self.loop_selection,
+            preview_volume_pct: self.master_volume_pct.clamp(0.0, 200.0),
+        }
+    }
+
+    fn mark_preferences_dirty(&mut self) {
+        self.prefs_dirty_since = Some(Instant::now());
+    }
+
+    fn flush_preferences_if_due(&mut self, events: &mut Vec<EditorEvent>, force: bool) {
+        let Some(dirty_at) = self.prefs_dirty_since else {
+            return;
+        };
+        if force || dirty_at.elapsed() >= PREF_SAVE_DEBOUNCE {
+            self.prefs_dirty_since = None;
+            events.push(EditorEvent::SaveEditorPreferences(
+                self.current_preferences(),
+            ));
+        }
+    }
+
+    /// Configure the destination folder used for full-resolution PNG screenshots.
+    pub fn set_screenshots_dir(&mut self, dir: PathBuf) {
+        self.screenshots_dir = Some(dir);
+    }
+
+    /// Configure the optional `save_screenshot` hotkey string displayed in tooltips.
+    pub fn set_save_screenshot_hotkey(&mut self, hotkey: Option<String>) {
+        self.save_screenshot_hotkey = hotkey.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Sync the reflected favorite state for the currently opened clip.
+    pub fn set_current_clip_favorite(&mut self, is_favorite: bool) {
+        self.is_current_favorite = is_favorite;
+    }
+
+    /// Returns `true` when undo history contains at least one entry for the active clip.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Returns `true` when redo history contains at least one entry for the active clip.
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    fn capture_snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            trim_in_secs: self.trim_in_secs,
+            trim_out_secs: self.trim_out_secs,
+            snap_in_to_keyframe: self.snap_in_to_keyframe,
+            loop_selection: self.loop_selection,
+            master_volume_pct: self.master_volume_pct,
+            compress_preset: self.compress_preset,
+            custom_target_mb: self.custom_target_mb,
+            target_mb: self.target_mb,
+            export_mode: self.export_mode,
+            compress_use_trim: self.compress_use_trim,
+            compress_mix_audio: self.compress_mix_audio,
+            tracks: self
+                .tracks
+                .iter()
+                .map(|t| (t.info.track_id, t.muted, t.volume_pct))
+                .collect(),
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: EditorSnapshot, ctx: &Context) {
+        let prev_prefs = self.current_preferences();
+        let duration = self
+            .clip
+            .as_ref()
+            .map(|c| c.probe.duration_secs.max(0.0))
+            .unwrap_or(0.0);
+        let (ti, to) = clamp_trim_range(snap.trim_in_secs, snap.trim_out_secs, duration);
+        self.trim_in_secs = ti;
+        self.trim_out_secs = to;
+        self.snap_in_to_keyframe = snap.snap_in_to_keyframe;
+        self.loop_selection = snap.loop_selection;
+        self.master_volume_pct = snap.master_volume_pct.clamp(0.0, 200.0);
+        self.compress_preset = snap.compress_preset;
+        self.custom_target_mb = snap.custom_target_mb;
+        self.target_mb = snap.target_mb;
+        self.export_mode = snap.export_mode;
+        self.compress_use_trim = snap.compress_use_trim;
+        self.compress_mix_audio = snap.compress_mix_audio;
+        for (track_id, muted, volume_pct) in snap.tracks {
+            if let Some(track) = self.tracks.iter_mut().find(|t| t.info.track_id == track_id) {
+                track.muted = muted;
+                track.volume_pct = volume_pct.clamp(0.0, 200.0);
+            }
+        }
+        if self.playhead_secs < ti || self.playhead_secs > to {
+            let target = self.playhead_secs.clamp(ti, to);
+            self.seek_to(target, ctx, true);
+        } else {
+            self.sync_audio_params();
+        }
+        if self.current_preferences() != prev_prefs {
+            self.mark_preferences_dirty();
+        }
+    }
+
+    /// Undo the last reversible edit on the currently loaded clip.
+    pub fn undo(&mut self, ctx: &Context) -> bool {
+        if self.clip.is_none() {
+            return false;
+        }
+        let current = self.capture_snapshot();
+        if let Some(prev) = self.history.undo(current) {
+            self.apply_snapshot(prev, ctx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Redo the last undone edit on the currently loaded clip.
+    pub fn redo(&mut self, ctx: &Context) -> bool {
+        if self.clip.is_none() {
+            return false;
+        }
+        let current = self.capture_snapshot();
+        if let Some(next) = self.history.redo(current) {
+            self.apply_snapshot(next, ctx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when clip preview playback is actively running or buffering to play.
     pub fn is_playing(&self) -> bool {
         self.is_playing && self.clip.is_some()
     }
@@ -646,11 +1194,25 @@ impl ClipEditor {
         self.pending_rename.is_some()
     }
 
+    fn invalidate_pending_preview_decodes(&mut self) -> u64 {
+        self.seek_generation = self.seek_generation.wrapping_add(1).max(1);
+        self.min_valid_request_id = self.last_request_id.saturating_add(1);
+        self.last_displayed_request_id = 0;
+        self.decoder.cancel_pending(self.seek_generation);
+        self.seek_generation
+    }
+
     /// Stop active video/audio preview playback immediately (e.g. when hiding to tray or renaming).
+    /// Non-blocking: never joins the decoder thread on the UI thread.
     pub fn stop_playback(&mut self) {
         self.is_playing = false;
+        self.playback_buffering = false;
+        self.buffering_started_at = None;
+        self.audio_started_for_pass = false;
         self.last_play_tick = None;
-        self.playback_stream = None;
+        self.stream_generation = self.stream_generation.wrapping_add(1).max(1);
+        self.playback_worker.stop(self.stream_generation);
+        self.invalidate_pending_preview_decodes();
         self.audio_preview.pause();
     }
 
@@ -663,9 +1225,11 @@ impl ClipEditor {
         self.preview_texture = None;
     }
 
-    /// Returns `true` when an async trim or compression export is currently in flight.
+    /// Returns `true` when an async trim, compression, or screenshot job is currently in flight.
     pub fn has_active_job(&self) -> bool {
-        self.active_compress.is_some() || self.active_trim.is_some()
+        self.active_compress.is_some()
+            || self.active_trim.is_some()
+            || self.active_screenshot.is_some()
     }
 
     /// Returns `true` when a clip is currently loaded in the editor.
@@ -694,12 +1258,109 @@ impl ClipEditor {
             let (ti, to) = clamp_trim_range(in_secs, out_secs, clip.probe.duration_secs);
             self.trim_in_secs = ti;
             self.trim_out_secs = to;
+            self.sync_audio_params();
         }
     }
 
     /// Seek the playhead to `secs` and force an immediate preview frame decode.
     pub fn seek_to_timestamp(&mut self, secs: f64, ctx: &Context) {
         self.seek_to(secs, ctx, true);
+    }
+
+    /// Asynchronously extract the exact current frame at original resolution and save as PNG
+    /// into the configured Screenshots subfolder.
+    pub fn trigger_save_screenshot(&mut self, ctx: &Context) {
+        let Some(clip) = self.clip.as_ref() else {
+            return;
+        };
+        if self.active_screenshot.is_some() {
+            return;
+        }
+        let clip_path = clip.metadata.path.clone();
+        let source_stem = clip_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".to_string());
+        let screenshots_dir = self.screenshots_dir.clone().unwrap_or_else(|| {
+            clip_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("Screenshots")
+        });
+        let timestamp_secs = self
+            .playhead_secs
+            .clamp(0.0, clip.probe.duration_secs.max(0.0));
+        self.spawn_screenshot_job(
+            clip_path,
+            timestamp_secs,
+            ScreenshotAction::SavePng {
+                screenshots_dir,
+                source_stem,
+            },
+            ctx,
+        );
+    }
+
+    /// Asynchronously extract the exact current frame at original resolution and copy to clipboard.
+    pub fn trigger_copy_screenshot(&mut self, ctx: &Context) {
+        let Some(clip) = self.clip.as_ref() else {
+            return;
+        };
+        if self.active_screenshot.is_some() {
+            return;
+        }
+        let clip_path = clip.metadata.path.clone();
+        let timestamp_secs = self
+            .playhead_secs
+            .clamp(0.0, clip.probe.duration_secs.max(0.0));
+        self.spawn_screenshot_job(
+            clip_path,
+            timestamp_secs,
+            ScreenshotAction::CopyClipboard,
+            ctx,
+        );
+    }
+
+    fn spawn_screenshot_job(
+        &mut self,
+        clip_path: PathBuf,
+        timestamp_secs: f64,
+        action: ScreenshotAction,
+        ctx: &Context,
+    ) {
+        let (tx, rx) = bounded::<Result<ScreenshotDone>>(1);
+        let worker_ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("cliprs-screenshot".to_string())
+            .spawn(move || {
+                let res = (|| -> Result<ScreenshotDone> {
+                    let frame = extract_full_resolution_frame_rgba(&clip_path, timestamp_secs)?;
+                    match action {
+                        ScreenshotAction::SavePng {
+                            screenshots_dir,
+                            source_stem,
+                        } => {
+                            let target = build_screenshot_path(&screenshots_dir, &source_stem);
+                            let saved_path = save_frame_png(&frame, &target)?;
+                            Ok(ScreenshotDone::Saved {
+                                path: saved_path,
+                                width: frame.width,
+                                height: frame.height,
+                            })
+                        }
+                        ScreenshotAction::CopyClipboard => {
+                            copy_image_to_clipboard(frame.width, frame.height, &frame.rgba)?;
+                            Ok(ScreenshotDone::Copied {
+                                width: frame.width,
+                                height: frame.height,
+                            })
+                        }
+                    }
+                })();
+                let _ = tx.send(res);
+                worker_ctx.request_repaint();
+            });
+        self.active_screenshot = Some(ActiveScreenshotJob { rx });
     }
 
     /// Load a clip from the library into the editor, decode its opening frame, and kick off
@@ -709,8 +1370,12 @@ impl ClipEditor {
         self.resume_playback_after_scrub = false;
         self.audio_preview.clear();
         self.audio_decode_gen = self.audio_decode_gen.wrapping_add(1);
+        self.history.reset();
+        self.active_track_drag_snapshot = None;
+        self.active_master_drag_snapshot = None;
 
         let duration = clip.probe.duration_secs.max(0.0);
+        // Never carry over temporary trim positions or per-track mute states across clips.
         self.tracks = clip
             .probe
             .audio_tracks
@@ -727,12 +1392,13 @@ impl ClipEditor {
         self.last_requested_ts = None;
         self.preview_timestamp_secs = 0.0;
         self.show_compress_options = false;
+        self.show_screenshot_menu = false;
         self.pending_rename = None;
 
         let path = clip.metadata.path.clone();
         let has_audio_tracks = !clip.probe.audio_tracks.is_empty();
         self.clip = Some(clip);
-        self.min_valid_request_id = self.last_request_id.saturating_add(1);
+        self.invalidate_pending_preview_decodes();
         self.sync_audio_params();
         self.request_frame_at(path.clone(), 0.0, ctx);
 
@@ -755,7 +1421,7 @@ impl ClipEditor {
     }
 
     /// Update the open clip's path and metadata in place after a safe on-disk rename without
-    /// discarding the loaded preview texture, trim handles, or decoded audio tracks.
+    /// discarding the loaded preview texture, trim handles, undo history, or decoded audio tracks.
     pub fn update_open_clip_after_rename(&mut self, old_path: &Path, updated_clip: LibraryClip) {
         let matches = self
             .clip
@@ -778,7 +1444,7 @@ impl ClipEditor {
     /// Close the currently loaded clip if its path matches `path` (e.g. after library deletion).
     ///
     /// Stops playback, clears cached preview state, invalidates pending frame decodes,
-    /// and resets trim boundaries cleanly.
+    /// clears undo history, and resets trim boundaries cleanly.
     pub fn close_if_path(&mut self, path: &Path) {
         let matches = self.clip.as_ref().is_some_and(|c| c.metadata.path == path);
         if !matches {
@@ -788,28 +1454,34 @@ impl ClipEditor {
         self.resume_playback_after_scrub = false;
         self.audio_preview.clear();
         self.audio_decode_gen = self.audio_decode_gen.wrapping_add(1);
+        self.history.reset();
+        self.active_track_drag_snapshot = None;
+        self.active_master_drag_snapshot = None;
         self.clip = None;
+        self.is_current_favorite = false;
         self.preview_texture = None;
         self.preview_timestamp_secs = 0.0;
         self.preview_error = None;
         self.last_requested_ts = None;
-        self.min_valid_request_id = self.last_request_id.saturating_add(1);
+        self.invalidate_pending_preview_decodes();
         self.playhead_secs = 0.0;
         self.trim_in_secs = 0.0;
         self.trim_out_secs = 0.0;
         self.drag_mode = TimelineDragMode::None;
         self.tracks.clear();
         self.show_compress_options = false;
+        self.show_screenshot_menu = false;
         self.pending_rename = None;
     }
 
-    /// Push current per-track gains, mute flags, and trim/loop bounds to the live audio player
-    /// and active continuous video stream worker.
+    /// Push current per-track gains (scaled by preview master volume), mute flags, and trim/loop
+    /// bounds to the live audio player and active continuous video stream worker.
     fn sync_audio_params(&self) {
+        let master_scale = (self.master_volume_pct / 100.0).clamp(0.0, 2.0);
         let gains: Vec<f32> = self
             .tracks
             .iter()
-            .map(|t| (t.volume_pct / 100.0).clamp(0.0, 2.0))
+            .map(|t| ((t.volume_pct / 100.0).clamp(0.0, 2.0) * master_scale).clamp(0.0, 2.0))
             .collect();
         let muted: Vec<bool> = self.tracks.iter().map(|t| t.muted).collect();
         self.audio_preview.set_track_levels(&gains, &muted);
@@ -822,9 +1494,11 @@ impl ClipEditor {
                 || audio_dur >= (self.trim_out_secs - 0.15).max(0.0));
         self.audio_preview
             .set_trim_loop(self.trim_in_secs, self.trim_out_secs, audio_loop);
-        if let Some(ref stream) = self.playback_stream {
-            stream.update_params(self.trim_in_secs, self.trim_out_secs, self.loop_selection);
-        }
+        self.playback_worker.update_params(
+            self.trim_in_secs,
+            self.trim_out_secs,
+            self.loop_selection,
+        );
     }
 
     fn upload_preview_image(&mut self, timestamp_secs: f64, img: ColorImage, ctx: &Context) {
@@ -839,18 +1513,73 @@ impl ClipEditor {
         }
     }
 
+    /// Strictly filter and apply a single-frame decoded preview result.
+    ///
+    /// Rejects stale generations, wrong clip paths, frames arriving while continuous playback owns
+    /// the viewport, and out-of-order request IDs. Returns `true` if applied.
+    fn apply_decoded_preview(&mut self, decoded: DecodedPreview, ctx: &Context) -> bool {
+        if self.is_playing {
+            return false;
+        }
+        if decoded.generation != self.seek_generation {
+            return false;
+        }
+        if decoded.request_id < self.min_valid_request_id {
+            return false;
+        }
+        let matches_clip = self
+            .clip
+            .as_ref()
+            .is_some_and(|c| c.metadata.path == decoded.clip_path);
+        if !matches_clip {
+            return false;
+        }
+        // When idle (not actively scrubbing a drag), accept only the exact final requested frame.
+        if self.drag_mode == TimelineDragMode::None && decoded.request_id != self.last_request_id {
+            return false;
+        }
+        if decoded.request_id < self.last_displayed_request_id {
+            return false;
+        }
+        self.last_displayed_request_id = decoded.request_id;
+        match decoded.image {
+            Ok(img) => {
+                self.upload_preview_image(decoded.timestamp_secs, img, ctx);
+            }
+            Err(err) => {
+                self.preview_error = Some(match err {
+                    ClipError::Editor(message) => message,
+                    other => other.to_string(),
+                });
+            }
+        }
+        true
+    }
+
     fn start_continuous_video_stream(&mut self, start_secs: f64, ctx: &Context) {
         let Some(clip_path) = self.clip.as_ref().map(|c| c.metadata.path.clone()) else {
             return;
         };
-        self.playback_stream = Some(ContinuousPlaybackWorker::start(
+        // Invalidate any pending single-frame preview decode so it can never overwrite streamed frames.
+        self.invalidate_pending_preview_decodes();
+
+        self.stream_generation = self.stream_generation.wrapping_add(1).max(1);
+        let gen = self.stream_generation;
+        self.playback_buffering = true;
+        self.buffering_started_at = Some(Instant::now());
+        self.audio_started_for_pass = false;
+        self.last_play_tick = None;
+        self.audio_preview.pause();
+        self.audio_preview.seek_secs(start_secs);
+        self.playback_worker.start(
+            gen,
             clip_path,
             start_secs,
             self.trim_in_secs,
             self.trim_out_secs,
             self.loop_selection,
             ctx.clone(),
-        ));
+        );
     }
 
     /// Advance wall-clock playback by `dt_secs`.
@@ -892,7 +1621,10 @@ impl ClipEditor {
     pub fn poll_background(&mut self, ctx: &Context) -> Vec<EditorEvent> {
         let mut events = Vec::new();
 
-        // 0. Poll completed background multi-track audio decoding for the active clip.
+        // 0. Flush any debounced editor preference updates cleanly.
+        self.flush_preferences_if_due(&mut events, false);
+
+        // 0b. Poll completed background multi-track audio decoding for the active clip.
         while let Ok(decoded_audio) = self.audio_decode_rx.try_recv() {
             let is_current = decoded_audio.generation == self.audio_decode_gen
                 && self
@@ -908,8 +1640,12 @@ impl ClipEditor {
                     self.audio_preview.load(mixer);
                     self.sync_audio_params();
                     self.audio_preview.seek_secs(self.playhead_secs);
-                    if self.is_playing {
+                    // Only start live audio immediately if we are actively playing AND not waiting
+                    // for the first decoded video frame to arrive.
+                    if self.is_playing && !self.playback_buffering {
                         self.audio_preview.play();
+                        self.audio_started_for_pass = self.audio_preview.is_output_available();
+                        self.last_play_tick = Some(Instant::now());
                     }
                 }
                 Err(err) => {
@@ -921,38 +1657,35 @@ impl ClipEditor {
             }
         }
 
-        // 1. Drain single-frame scrub preview results, keeping only the newest matching clip.
+        // 1. Drain single-frame scrub preview results, strictly keeping only the newest valid one.
         let mut newest_preview: Option<DecodedPreview> = None;
         while let Some(decoded) = self.decoder.try_recv() {
-            if decoded.request_id >= self.min_valid_request_id
-                && self
+            if self.is_playing {
+                continue;
+            }
+            if decoded.generation != self.seek_generation
+                || decoded.request_id < self.min_valid_request_id
+                || self
                     .clip
                     .as_ref()
-                    .is_some_and(|c| c.metadata.path == decoded.clip_path)
-                && newest_preview
-                    .as_ref()
-                    .is_none_or(|prev| decoded.request_id >= prev.request_id)
+                    .is_none_or(|c| c.metadata.path != decoded.clip_path)
+            {
+                continue;
+            }
+            if newest_preview
+                .as_ref()
+                .is_none_or(|prev| decoded.request_id >= prev.request_id)
             {
                 newest_preview = Some(decoded);
             }
         }
 
         if let Some(decoded) = newest_preview {
-            match decoded.image {
-                Ok(img) => {
-                    self.upload_preview_image(decoded.timestamp_secs, img, ctx);
-                }
-                Err(err) => {
-                    self.preview_error = Some(match err {
-                        ClipError::Editor(message) => message,
-                        other => other.to_string(),
-                    });
-                }
-            }
+            let _ = self.apply_decoded_preview(decoded, ctx);
         }
 
         // 2. Synchronize active playback with live audio clock (or monotonic wall clock fallback)
-        //    and present ~30fps frames from `ContinuousVideoDecoder`.
+        //    and present frames strictly matching `self.stream_generation`.
         if self.is_playing {
             if let Some((clip_path, clip_duration)) = self
                 .clip
@@ -960,101 +1693,193 @@ impl ClipEditor {
                 .map(|c| (c.metadata.path.clone(), c.probe.duration_secs.max(0.0)))
             {
                 self.sync_audio_params();
+                let stream_gen = self.stream_generation;
 
-                let prev_playhead = self.playhead_secs;
-                let audio_dur = self.audio_preview.duration_secs();
-                let use_audio_clock = self.audio_preview.is_output_available()
-                    && self.audio_preview.has_audio()
-                    && (audio_dur >= (self.trim_out_secs - 0.15).max(0.0)
-                        || self.playhead_secs < (audio_dur - 0.05).max(0.0));
-
-                let mut wrapped = false;
-                let mut wall_clock_wrapped = false;
-                if use_audio_clock {
-                    if !self.audio_preview.is_playing() {
-                        if !self.loop_selection && self.trim_out_secs <= audio_dur + 0.15 {
-                            self.playhead_secs = self.trim_out_secs.clamp(0.0, clip_duration);
-                            self.stop_playback();
-                            let ts = self.playhead_secs;
-                            self.request_frame_at(clip_path.clone(), ts, ctx);
-                        } else {
-                            // Audio track ended early before trim_out; continue silent video via wall clock.
-                            let now = Instant::now();
-                            let dt = self
-                                .last_play_tick
-                                .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
-                                .unwrap_or(0.0)
-                                .min(0.1);
-                            self.last_play_tick = Some(now);
-                            wrapped = self.tick_playback(dt);
-                            wall_clock_wrapped = wrapped;
-                        }
-                    } else if let Some(audio_ts) = self.audio_preview.current_timestamp_secs() {
-                        let clamped = audio_ts.clamp(0.0, clip_duration);
-                        if self.loop_selection && clamped + 0.25 < prev_playhead {
-                            wrapped = true;
-                        }
-                        self.playhead_secs = clamped;
-                        self.last_play_tick = Some(Instant::now());
-                    }
-                } else {
-                    let now = Instant::now();
-                    let dt = self
-                        .last_play_tick
-                        .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
-                        .unwrap_or(0.0)
-                        .min(0.1);
-                    self.last_play_tick = Some(now);
-                    wrapped = self.tick_playback(dt);
-                    wall_clock_wrapped = wrapped;
-                }
-
-                if wall_clock_wrapped && self.is_playing && self.audio_preview.has_audio() {
-                    self.audio_preview.seek_secs(self.playhead_secs);
-                    if !self.audio_preview.is_playing() {
-                        self.audio_preview.play();
-                    }
-                }
-
-                if !self.is_playing {
-                    // Playback reached trim_out cleanly under wall clock.
-                    self.stop_playback();
-                    let ts = self.playhead_secs;
-                    self.request_frame_at(clip_path, ts, ctx);
-                } else {
-                    let needs_restart = self
-                        .playback_stream
-                        .as_ref()
-                        .is_none_or(|s| s.eof && self.loop_selection);
-                    if needs_restart {
-                        self.start_continuous_video_stream(self.playhead_secs, ctx);
-                    }
-
-                    let mut stream_failed = false;
-                    let mut streamed_frame: Option<(f64, ColorImage)> = None;
-                    if let Some(ref mut stream) = self.playback_stream {
-                        streamed_frame =
-                            stream.poll_frame_for_timestamp(self.playhead_secs, wrapped);
-                        stream_failed = stream.failed;
-                    }
-
-                    if let Some((frame_ts, img)) = streamed_frame {
+                if self.playback_buffering {
+                    let first_frame = self.playback_worker.poll_frame_for_timestamp(
+                        stream_gen,
+                        self.playhead_secs,
+                        true,
+                        None,
+                    );
+                    if let Some((frame_ts, img)) = first_frame {
                         self.upload_preview_image(frame_ts, img, ctx);
-                    } else if stream_failed {
-                        // Graceful fallback to single-frame preview decoder if continuous decoder
-                        // failed (e.g. missing ffmpeg on a non-Windows headless test host).
-                        let should_decode = wrapped
-                            || self.last_requested_ts.is_none_or(|ts| {
+                        self.playback_buffering = false;
+                        self.buffering_started_at = None;
+                        self.last_play_tick = Some(Instant::now());
+                        let clamped_ts = frame_ts
+                            .clamp(self.trim_in_secs, self.trim_out_secs.max(self.trim_in_secs));
+                        if (clamped_ts - self.playhead_secs).abs() > 0.05 {
+                            self.playhead_secs = clamped_ts;
+                        }
+                        if self.audio_preview.has_audio() {
+                            self.audio_preview.seek_secs(self.playhead_secs);
+                            self.audio_preview.play();
+                            self.audio_started_for_pass = self.audio_preview.is_output_available();
+                        }
+                        self.playback_worker
+                            .update_playhead(self.playhead_secs, false);
+                    } else if self.playback_worker.failed
+                        || self.playback_worker.eof
+                        || self
+                            .buffering_started_at
+                            .is_some_and(|t| t.elapsed() >= PLAYBACK_BUFFER_TIMEOUT)
+                    {
+                        self.playback_buffering = false;
+                        self.buffering_started_at = None;
+                        self.last_play_tick = Some(Instant::now());
+                        if self.audio_preview.has_audio() {
+                            self.audio_preview.seek_secs(self.playhead_secs);
+                            self.audio_preview.play();
+                            self.audio_started_for_pass = self.audio_preview.is_output_available();
+                        }
+                        self.playback_worker
+                            .update_playhead(self.playhead_secs, false);
+                        if self.playback_worker.failed {
+                            let ts = self.playhead_secs;
+                            self.request_frame_at_playing_fallback(clip_path, ts, ctx);
+                        }
+                    }
+                } else {
+                    let prev_playhead = self.playhead_secs;
+                    let audio_dur = self.audio_preview.duration_secs();
+                    let use_audio_clock = self.audio_started_for_pass
+                        && self.audio_preview.is_output_available()
+                        && self.audio_preview.has_audio()
+                        && (audio_dur >= (self.trim_out_secs - 0.15).max(0.0)
+                            || self.playhead_secs < (audio_dur - 0.05).max(0.0));
+
+                    let mut wrapped = false;
+                    let mut wall_clock_wrapped = false;
+                    if use_audio_clock {
+                        if !self.audio_preview.is_playing() {
+                            let audio_ts = self
+                                .audio_preview
+                                .current_timestamp_secs()
+                                .unwrap_or(self.playhead_secs);
+                            let near_end = audio_ts >= (self.trim_out_secs - 0.25).max(0.0)
+                                || self.playback_worker.eof;
+                            if !self.loop_selection
+                                && self.trim_out_secs <= audio_dur + 0.15
+                                && near_end
+                            {
+                                self.playhead_secs = self.trim_out_secs.clamp(0.0, clip_duration);
+                                self.stop_playback();
+                                let ts = self.playhead_secs;
+                                self.request_frame_at(clip_path.clone(), ts, ctx);
+                            } else {
+                                // Audio ended early or device hiccuped; continue seamlessly via wall clock.
+                                let now = Instant::now();
+                                let dt = self
+                                    .last_play_tick
+                                    .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+                                    .unwrap_or(0.0)
+                                    .min(0.1);
+                                self.last_play_tick = Some(now);
+                                wrapped = self.tick_playback(dt);
+                                wall_clock_wrapped = wrapped;
+                            }
+                        } else if let Some(audio_ts) = self.audio_preview.current_timestamp_secs() {
+                            let clamped = audio_ts.clamp(0.0, clip_duration);
+                            if self.loop_selection && clamped + 0.25 < prev_playhead {
+                                wrapped = true;
+                            }
+                            self.playhead_secs = clamped;
+                            self.last_play_tick = Some(Instant::now());
+                        }
+                    } else {
+                        let now = Instant::now();
+                        let dt = self
+                            .last_play_tick
+                            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+                            .unwrap_or(0.0)
+                            .min(0.1);
+                        self.last_play_tick = Some(now);
+                        wrapped = self.tick_playback(dt);
+                        wall_clock_wrapped = wrapped;
+                    }
+
+                    if !self.is_playing {
+                        // Playback reached trim_out cleanly under wall clock: decode exact end frame.
+                        self.stop_playback();
+                        let ts = self.playhead_secs.clamp(0.0, clip_duration);
+                        self.request_frame_at(clip_path, ts, ctx);
+                    } else if wrapped {
+                        // Loop wrap: restart stream strictly at `trim_in` with a fresh generation so
+                        // pre-wrap frames can NEVER flash or leak back into the viewport.
+                        let restart_at = self.trim_in_secs.clamp(0.0, clip_duration);
+                        self.playhead_secs = restart_at;
+                        self.start_continuous_video_stream(restart_at, ctx);
+                        if wall_clock_wrapped && self.audio_preview.has_audio() {
+                            self.audio_preview.seek_secs(restart_at);
+                        }
+                    } else {
+                        self.playback_worker
+                            .update_playhead(self.playhead_secs, false);
+                        let stream_failed = self.playback_worker.failed;
+                        let min_ts = Some(self.preview_timestamp_secs);
+                        let streamed_frame = self.playback_worker.poll_frame_for_timestamp(
+                            stream_gen,
+                            self.playhead_secs,
+                            false,
+                            min_ts,
+                        );
+
+                        if let Some((frame_ts, img)) = streamed_frame {
+                            self.upload_preview_image(frame_ts, img, ctx);
+                        } else if stream_failed {
+                            // Graceful fallback to single-frame preview decoder if continuous decoder
+                            // failed (e.g. missing ffmpeg on a non-Windows headless test host).
+                            let should_decode = self.last_requested_ts.is_none_or(|ts| {
                                 (self.playhead_secs - ts).abs() >= PLAYBACK_DECODE_STEP_SECS
                             });
-                        if should_decode {
-                            let ts = self.playhead_secs;
-                            self.request_frame_at(clip_path, ts, ctx);
+                            if should_decode {
+                                let ts = self.playhead_secs;
+                                self.request_frame_at_playing_fallback(clip_path, ts, ctx);
+                            }
                         }
                     }
                 }
             } else {
                 self.stop_playback();
+            }
+        }
+
+        // 2b. Poll active async full-resolution screenshot extraction job.
+        if let Some(job) = self.active_screenshot.as_ref() {
+            match job.rx.try_recv() {
+                Ok(Ok(ScreenshotDone::Saved {
+                    path,
+                    width,
+                    height,
+                })) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    events.push(EditorEvent::ToastSuccessWithFolder {
+                        message: format!("Saved screenshot '{name}' ({width}×{height})"),
+                        folder_target: path,
+                    });
+                    self.active_screenshot = None;
+                }
+                Ok(Ok(ScreenshotDone::Copied { width, height })) => {
+                    events.push(EditorEvent::ToastSuccess(format!(
+                        "Copied frame ({width}×{height}) to clipboard"
+                    )));
+                    self.active_screenshot = None;
+                }
+                Ok(Err(err)) => {
+                    events.push(EditorEvent::ToastError(format!("Screenshot failed: {err}")));
+                    self.active_screenshot = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    events.push(EditorEvent::ToastError(
+                        "Screenshot worker disconnected unexpectedly".to_string(),
+                    ));
+                    self.active_screenshot = None;
+                }
             }
         }
 
@@ -1133,7 +1958,22 @@ impl ClipEditor {
     fn request_frame_at(&mut self, clip_path: PathBuf, timestamp_secs: f64, ctx: &Context) {
         let clamped = timestamp_secs.max(0.0);
         self.last_requested_ts = Some(clamped);
-        self.last_request_id = self.decoder.request(clip_path, clamped, ctx.clone());
+        let gen = self.seek_generation;
+        self.last_request_id = self.decoder.request(gen, clip_path, clamped, ctx.clone());
+    }
+
+    fn request_frame_at_playing_fallback(
+        &mut self,
+        clip_path: PathBuf,
+        timestamp_secs: f64,
+        ctx: &Context,
+    ) {
+        // Fallback path when ContinuousVideoDecoder fails to open: still keep generation tagged.
+        self.last_requested_ts = Some(timestamp_secs.max(0.0));
+        let gen = self.seek_generation;
+        self.last_request_id =
+            self.decoder
+                .request(gen, clip_path, timestamp_secs.max(0.0), ctx.clone());
     }
 
     fn seek_to(&mut self, ts: f64, ctx: &Context, force_decode: bool) {
@@ -1147,12 +1987,10 @@ impl ClipEditor {
         self.audio_preview.seek_secs(clamped);
 
         if self.is_playing {
-            self.last_play_tick = Some(Instant::now());
+            // Never race single-frame preview decoder against continuous playback stream.
             self.sync_audio_params();
-            if self.audio_preview.has_audio() && !self.audio_preview.is_playing() {
-                self.audio_preview.play();
-            }
             self.start_continuous_video_stream(clamped, ctx);
+            return;
         }
 
         let should_decode = force_decode
@@ -1160,6 +1998,9 @@ impl ClipEditor {
                 .last_requested_ts
                 .is_none_or(|prev| (clamped - prev).abs() >= SCRUB_DECODE_STEP_SECS);
         if should_decode {
+            if force_decode {
+                self.invalidate_pending_preview_decodes();
+            }
             self.request_frame_at(path, clamped, ctx);
         }
     }
@@ -1173,23 +2014,22 @@ impl ClipEditor {
             self.stop_playback();
         } else {
             // If playhead is outside or at the end of the trim window, restart from `trim_in`.
-            if self.playhead_secs < self.trim_in_secs
+            let start = if self.playhead_secs < self.trim_in_secs
                 || self.playhead_secs >= (self.trim_out_secs - 0.05).max(self.trim_in_secs)
             {
-                let start = self.trim_in_secs;
-                self.seek_to(start, ctx, true);
-            }
+                self.playhead_secs = self.trim_in_secs;
+                self.trim_in_secs
+            } else {
+                self.playhead_secs
+            };
             self.is_playing = true;
-            self.last_play_tick = Some(Instant::now());
             self.sync_audio_params();
-            self.audio_preview.seek_secs(self.playhead_secs);
-            self.audio_preview.play();
-            let start = self.playhead_secs;
             self.start_continuous_video_stream(start, ctx);
         }
     }
 
-    fn set_trim_in_at_playhead(&mut self, clip: &LibraryClip) {
+    fn set_trim_in_at_playhead(&mut self, clip: &LibraryClip, ctx: &Context) {
+        let before = self.capture_snapshot();
         let raw_in = if self.snap_in_to_keyframe {
             snap_to_keyframe_before(self.playhead_secs, &clip.probe.keyframe_timestamps_secs)
         } else {
@@ -1198,10 +2038,17 @@ impl ClipEditor {
         let (ti, to) = clamp_trim_range(raw_in, self.trim_out_secs, clip.probe.duration_secs);
         self.trim_in_secs = ti;
         self.trim_out_secs = to;
-        self.sync_audio_params();
+        let after = self.capture_snapshot();
+        self.history.push_change(before, &after);
+        if self.playhead_secs < ti {
+            self.seek_to(ti, ctx, true);
+        } else {
+            self.sync_audio_params();
+        }
     }
 
-    fn set_trim_out_at_playhead(&mut self, clip: &LibraryClip) {
+    fn set_trim_out_at_playhead(&mut self, clip: &LibraryClip, ctx: &Context) {
+        let before = self.capture_snapshot();
         let (ti, to) = clamp_trim_range(
             self.trim_in_secs,
             self.playhead_secs,
@@ -1209,7 +2056,13 @@ impl ClipEditor {
         );
         self.trim_in_secs = ti;
         self.trim_out_secs = to;
-        self.sync_audio_params();
+        let after = self.capture_snapshot();
+        self.history.push_change(before, &after);
+        if self.playhead_secs > to {
+            self.seek_to(to, ctx, true);
+        } else {
+            self.sync_audio_params();
+        }
     }
 
     fn handle_editor_shortcuts(
@@ -1232,7 +2085,11 @@ impl ClipEditor {
         let mut key_i = false;
         let mut key_o = false;
         let mut key_l = false;
+        let mut key_f = false;
         let mut esc = false;
+        let mut cmd_undo = false;
+        let mut cmd_redo = false;
+        let mut cmd_info = false;
 
         ctx.input(|i| {
             for ev in &i.events {
@@ -1244,6 +2101,23 @@ impl ClipEditor {
                     ..
                 } = ev
                 {
+                    let primary = modifiers.command
+                        || if cfg!(target_os = "macos") {
+                            modifiers.mac_cmd
+                        } else {
+                            modifiers.ctrl
+                        };
+                    if primary && !modifiers.alt {
+                        match key {
+                            Key::Z if !*repeat && modifiers.shift => cmd_redo = true,
+                            Key::Z if !*repeat => cmd_undo = true,
+                            Key::Y if !*repeat && !cfg!(target_os = "macos") => cmd_redo = true,
+                            Key::I if !*repeat && !modifiers.shift => cmd_info = true,
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     let no_mods = !modifiers.command && !modifiers.ctrl && !modifiers.alt;
                     if !no_mods {
                         continue;
@@ -1262,6 +2136,7 @@ impl ClipEditor {
                         Key::I if !*repeat && !modifiers.shift => key_i = true,
                         Key::O if !*repeat && !modifiers.shift => key_o = true,
                         Key::L if !*repeat && !modifiers.shift => key_l = true,
+                        Key::F if !*repeat && !modifiers.shift => key_f = true,
                         _ => {}
                     }
                 }
@@ -1270,8 +2145,18 @@ impl ClipEditor {
 
         let duration = clip.probe.duration_secs.max(0.0);
         if esc {
-            self.stop_playback();
-            events.push(EditorEvent::GoToLibrary);
+            if self.show_screenshot_menu {
+                self.show_screenshot_menu = false;
+            } else {
+                self.stop_playback();
+                events.push(EditorEvent::GoToLibrary);
+            }
+        } else if cmd_undo {
+            let _ = self.undo(ctx);
+        } else if cmd_redo {
+            let _ = self.redo(ctx);
+        } else if cmd_info {
+            events.push(EditorEvent::OpenClipInfo(clip.metadata.path.clone()));
         } else if space {
             self.toggle_play_pause(ctx);
         } else if let Some(delta) = step_delta_secs {
@@ -1279,12 +2164,19 @@ impl ClipEditor {
             let target = (self.playhead_secs + delta).clamp(0.0, duration);
             self.seek_to(target, ctx, true);
         } else if key_i {
-            self.set_trim_in_at_playhead(clip);
+            self.set_trim_in_at_playhead(clip, ctx);
         } else if key_o {
-            self.set_trim_out_at_playhead(clip);
+            self.set_trim_out_at_playhead(clip, ctx);
         } else if key_l {
+            let before = self.capture_snapshot();
             self.loop_selection = !self.loop_selection;
+            let after = self.capture_snapshot();
+            self.history.push_change(before, &after);
+            self.mark_preferences_dirty();
             self.sync_audio_params();
+        } else if key_f {
+            self.is_current_favorite = !self.is_current_favorite;
+            events.push(EditorEvent::ToggleFavorite(clip.metadata.path.clone()));
         }
     }
 
@@ -1316,7 +2208,7 @@ impl ClipEditor {
         self.handle_editor_shortcuts(&clip, &ctx, &mut events);
 
         // 1. Unified 56px Top Contextual Bar
-        self.render_top_bar(ui, &clip);
+        self.render_top_bar(ui, &clip, &ctx, &mut events);
 
         // 2. Remaining Workspace Body
         let body_avail_w = ui.available_width().max(320.0);
@@ -1344,7 +2236,7 @@ impl ClipEditor {
             self.estimated_audio_mixer_height(content_w) + section_gap
         };
         let compress_opts_h = if self.show_compress_options {
-            78.0 + section_gap
+            116.0 + section_gap
         } else {
             0.0
         };
@@ -1435,14 +2327,20 @@ impl ClipEditor {
         let inner_w = (content_w - 26.0).max(200.0);
         if inner_w >= 720.0 {
             let rows = self.tracks.len().div_ceil(3) as f32;
-            26.0 + 18.0 + 8.0 + rows * 76.0 + (rows - 1.0).max(0.0) * SPACE_2
+            26.0 + 20.0 + 8.0 + rows * 76.0 + (rows - 1.0).max(0.0) * SPACE_2
         } else {
             let rows = self.tracks.len() as f32;
-            26.0 + 18.0 + 8.0 + rows * 76.0 + (rows - 1.0).max(0.0) * SPACE_2
+            26.0 + 20.0 + 8.0 + rows * 76.0 + (rows - 1.0).max(0.0) * SPACE_2
         }
     }
 
-    fn render_top_bar(&mut self, ui: &mut Ui, clip: &LibraryClip) {
+    fn render_top_bar(
+        &mut self,
+        ui: &mut Ui,
+        clip: &LibraryClip,
+        ctx: &Context,
+        events: &mut Vec<EditorEvent>,
+    ) {
         let bar_w = ui.available_width().max(320.0);
         let (bar_rect, _) =
             ui.allocate_exact_size(Vec2::new(bar_w, TOP_BAR_HEIGHT), Sense::hover());
@@ -1463,24 +2361,57 @@ impl ClipEditor {
             ),
         );
 
+        let show_spec = inner_rect.width() >= 660.0;
         let spec_text = format_clip_spec_readout(clip);
-        let spec_w = ui
-            .painter()
-            .layout_no_wrap(spec_text.clone(), font_mono(11.5), TEXT_SECONDARY)
-            .size()
-            .x;
+        let spec_w = if show_spec {
+            ui.painter()
+                .layout_no_wrap(spec_text.clone(), font_mono(11.5), TEXT_SECONDARY)
+                .size()
+                .x
+                + 16.0
+        } else {
+            0.0
+        };
+
+        let undo_tip = if cfg!(target_os = "macos") {
+            "Undo (Cmd+Z)"
+        } else {
+            "Undo (Ctrl+Z)"
+        };
+        let redo_tip = if cfg!(target_os = "macos") {
+            "Redo (Cmd+Shift+Z)"
+        } else {
+            "Redo (Ctrl+Y)"
+        };
+        let info_tip = if cfg!(target_os = "macos") {
+            "Clip information (Cmd+I)"
+        } else {
+            "Clip information (Ctrl+I)"
+        };
+        let fav_tip = if self.is_current_favorite {
+            "Remove from favorites (F)"
+        } else {
+            "Add to favorites (F)"
+        };
+        let screenshot_tip = match self.save_screenshot_hotkey.as_deref() {
+            Some(hk) => format!("Save screenshot as PNG ({hk})"),
+            None => "Save screenshot as PNG (original resolution)".to_string(),
+        };
 
         let mut bar_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(inner_rect)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        {
+        let camera_menu_anchor: Option<Rect> = {
             let ui = &mut bar_ui;
-            ui.spacing_mut().item_spacing.x = SPACE_2;
+            ui.spacing_mut().item_spacing.x = SPACE_1;
 
+            // Reserve space for: Rename, Star, Info, divider, Undo, Redo, Camera, Chevron + spec
+            let action_cluster_w = 240.0;
             let title = format_editor_clip_title(clip);
-            let title_max_w = (inner_rect.right() - ui.cursor().left() - spec_w - 66.0).max(80.0);
+            let title_max_w =
+                (inner_rect.right() - ui.cursor().left() - spec_w - action_cluster_w).max(60.0);
             let title_resp = ui
                 .scope(|ui| {
                     ui.set_max_width(title_max_w);
@@ -1496,6 +2427,8 @@ impl ClipEditor {
                 .inner;
             title_resp.on_hover_text(&clip.metadata.filename);
 
+            ui.add_space(SPACE_1);
+
             if components::icon_button(ui, Icon::Pencil, "Rename clip", false, false).clicked() {
                 let current_stem = clip
                     .metadata
@@ -1506,10 +2439,141 @@ impl ClipEditor {
                 self.pending_rename = Some((clip.metadata.path.clone(), current_stem));
             }
 
-            // Right-aligned tabular monospace video/file spec readout.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(text_mono(spec_text, 11.5, TEXT_SECONDARY));
+            if favorite_star_button(ui, self.is_current_favorite, fav_tip).clicked() {
+                self.is_current_favorite = !self.is_current_favorite;
+                events.push(EditorEvent::ToggleFavorite(clip.metadata.path.clone()));
+            }
+
+            if components::icon_button(ui, Icon::Info, info_tip, false, false).clicked() {
+                events.push(EditorEvent::OpenClipInfo(clip.metadata.path.clone()));
+            }
+
+            // Subtle divider separating clip actions from edit/screenshot tools.
+            let (div_rect, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
+            ui.painter().vline(
+                div_rect.center().x,
+                div_rect.top()..=div_rect.bottom(),
+                Stroke::new(1.0, BORDER_DIVIDER),
+            );
+
+            let can_undo = self.history.can_undo();
+            if ui
+                .add_enabled_ui(can_undo, |ui| {
+                    components::icon_button(ui, Icon::Undo, undo_tip, false, false).clicked()
+                })
+                .inner
+            {
+                let _ = self.undo(ctx);
+            }
+
+            let can_redo = self.history.can_redo();
+            if ui
+                .add_enabled_ui(can_redo, |ui| {
+                    components::icon_button(ui, Icon::Redo, redo_tip, false, false).clicked()
+                })
+                .inner
+            {
+                let _ = self.redo(ctx);
+            }
+
+            let screenshot_busy = self.active_screenshot.is_some();
+            if ui
+                .add_enabled_ui(!screenshot_busy, |ui| {
+                    components::icon_button(
+                        ui,
+                        Icon::Camera,
+                        if screenshot_busy {
+                            "Extracting screenshot…"
+                        } else {
+                            screenshot_tip.as_str()
+                        },
+                        false,
+                        false,
+                    )
+                    .clicked()
+                })
+                .inner
+            {
+                self.show_screenshot_menu = false;
+                self.trigger_save_screenshot(ctx);
+            }
+
+            let menu_resp = ui.add_enabled_ui(!screenshot_busy, |ui| {
+                components::icon_button(
+                    ui,
+                    Icon::ChevronDown,
+                    "More screenshot actions",
+                    self.show_screenshot_menu,
+                    false,
+                )
             });
+            let anchor_rect = menu_resp.inner.rect;
+            if menu_resp.inner.clicked() {
+                self.show_screenshot_menu = !self.show_screenshot_menu;
+            }
+
+            // Right-aligned tabular monospace video/file spec readout.
+            if show_spec {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(text_mono(spec_text, 11.5, TEXT_SECONDARY));
+                });
+            }
+            Some(anchor_rect)
+        };
+
+        // Compact floating popup menu for Screenshot actions (Save PNG / Copy to clipboard).
+        if self.show_screenshot_menu {
+            if let Some(anchor) = camera_menu_anchor {
+                let menu_id = egui::Id::unique("clip_editor_screenshot_menu");
+                let popup_pos = Pos2::new((anchor.right() - 212.0).max(8.0), anchor.bottom() + 4.0);
+                let area_resp = egui::Area::new(menu_id)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(popup_pos)
+                    .show(ctx, |ui| {
+                        Frame::NONE
+                            .fill(BG_SURFACE)
+                            .stroke(Stroke::new(1.0, BORDER_HOVER))
+                            .corner_radius(CORNER_CONTROL)
+                            .inner_margin(Margin::same(6))
+                            .shadow(Shadow::NONE)
+                            .show(ui, |ui| {
+                                ui.set_width(204.0);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if components::ghost_button(
+                                    ui,
+                                    Some(Icon::Camera),
+                                    "Save frame as PNG",
+                                )
+                                .clicked()
+                                {
+                                    self.show_screenshot_menu = false;
+                                    self.trigger_save_screenshot(ctx);
+                                }
+                                if components::ghost_button(
+                                    ui,
+                                    Some(Icon::Copy),
+                                    "Copy frame to clipboard",
+                                )
+                                .clicked()
+                                {
+                                    self.show_screenshot_menu = false;
+                                    self.trigger_copy_screenshot(ctx);
+                                }
+                            });
+                    });
+
+                let clicked_outside = ctx.input(|i| {
+                    i.pointer.any_click()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !area_resp.response.rect.contains(p) && !anchor.contains(p)
+                        })
+                });
+                if clicked_outside {
+                    self.show_screenshot_menu = false;
+                }
+            } else {
+                self.show_screenshot_menu = false;
+            }
         }
     }
 
@@ -1720,17 +2784,37 @@ impl ClipEditor {
                 };
 
                 if reset_clicked {
+                    let before = self.capture_snapshot();
                     self.trim_in_secs = 0.0;
                     self.trim_out_secs = duration;
+                    let after = self.capture_snapshot();
+                    self.history.push_change(before, &after);
+                    self.sync_audio_params();
                 }
-                if snap_changed && self.snap_in_to_keyframe {
-                    let aligned_in = snap_to_keyframe_before(
-                        self.trim_in_secs,
-                        &clip.probe.keyframe_timestamps_secs,
-                    );
-                    let (ti, to) = clamp_trim_range(aligned_in, self.trim_out_secs, duration);
-                    self.trim_in_secs = ti;
-                    self.trim_out_secs = to;
+                if snap_changed {
+                    let new_snap = self.snap_in_to_keyframe;
+                    // Revert momentarily to capture exact pre-change snapshot for undo history.
+                    self.snap_in_to_keyframe = !new_snap;
+                    let before = self.capture_snapshot();
+                    self.snap_in_to_keyframe = new_snap;
+                    if new_snap {
+                        let aligned_in = snap_to_keyframe_before(
+                            self.trim_in_secs,
+                            &clip.probe.keyframe_timestamps_secs,
+                        );
+                        let (ti, to) = clamp_trim_range(aligned_in, self.trim_out_secs, duration);
+                        self.trim_in_secs = ti;
+                        self.trim_out_secs = to;
+                        if self.export_mode == EditorExportMode::Precise {
+                            self.export_mode = EditorExportMode::Lossless;
+                        }
+                    } else if self.export_mode == EditorExportMode::Lossless {
+                        self.export_mode = EditorExportMode::Precise;
+                    }
+                    let after = self.capture_snapshot();
+                    self.history.push_change(before, &after);
+                    self.mark_preferences_dirty();
+                    self.sync_audio_params();
                 }
 
                 // 3. Center: In, Out, and Selected tabular mono badges
@@ -1776,6 +2860,7 @@ impl ClipEditor {
                 ui.add_space(SPACE_1);
 
                 // Full-width custom-painted interactive timeline scrubber
+                let pre_timeline_snapshot = self.capture_snapshot();
                 let tl_out = components::timeline_scrubber(
                     ui,
                     TimelineState {
@@ -1792,10 +2877,13 @@ impl ClipEditor {
                 );
 
                 if tl_out.interaction_started {
+                    self.history.begin_drag(pre_timeline_snapshot);
                     self.resume_playback_after_scrub = self.is_playing;
                     self.stop_playback();
                 }
                 if tl_out.interaction_ended {
+                    let post_timeline_snapshot = self.capture_snapshot();
+                    self.history.commit_drag(&post_timeline_snapshot);
                     let final_ts = self.playhead_secs;
                     let should_resume = self.resume_playback_after_scrub;
                     self.resume_playback_after_scrub = false;
@@ -1804,10 +2892,7 @@ impl ClipEditor {
                         || final_ts < (self.trim_out_secs - 0.05).max(self.trim_in_secs);
                     if should_resume && can_continue {
                         self.is_playing = true;
-                        self.last_play_tick = Some(Instant::now());
                         self.sync_audio_params();
-                        self.audio_preview.seek_secs(final_ts);
-                        self.audio_preview.play();
                         self.start_continuous_video_stream(final_ts, ctx);
                     }
                 } else if tl_out.playhead_changed {
@@ -1818,6 +2903,16 @@ impl ClipEditor {
     }
 
     fn render_audio_mixer_panel(&mut self, ui: &mut Ui) {
+        let pre_panel_snapshot = self.capture_snapshot();
+        let mut discrete_edit_before: Option<EditorSnapshot> = None;
+        let mut master_changed = false;
+        let mut master_drag_started = false;
+        let mut master_drag_stopped = false;
+        let mut track_drag_started = false;
+        let mut track_drag_stopped = false;
+        let mut track_double_clicked = false;
+        let mut track_mute_toggled = false;
+
         components::inset_card(ui, SPACE_3, |ui| {
             let inner_w = ui.available_width().max(200.0);
             ui.set_width(inner_w);
@@ -1830,8 +2925,8 @@ impl ClipEditor {
                 ("Preserved separately on lossless export", TEXT_MUTED)
             };
 
-            // Compact 18px header row (avoids 28px interact_size inflation)
-            let (header_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 18.0), Sense::hover());
+            // Compact 18px header row with inline preview master volume (zero extra vertical height).
+            let (header_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 20.0), Sense::hover());
             let mut header_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(header_rect)
@@ -1843,11 +2938,45 @@ impl ClipEditor {
                     .color(TEXT_PRIMARY),
             );
             header_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(caption)
-                        .font(font_regular(11.5))
-                        .color(caption_color),
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(text_mono(
+                    format!("{:.0}%", self.master_volume_pct),
+                    11.0,
+                    TEXT_SECONDARY,
+                ));
+                let slider_resp = components::sleek_slider(
+                    ui,
+                    "clip_editor_master_vol",
+                    &mut self.master_volume_pct,
+                    0.0..=200.0,
+                    76.0,
                 );
+                if slider_resp.drag_started() {
+                    master_drag_started = true;
+                }
+                if slider_resp.changed() {
+                    self.master_volume_pct = self.master_volume_pct.round();
+                    master_changed = true;
+                }
+                if slider_resp.double_clicked() {
+                    discrete_edit_before = Some(pre_panel_snapshot.clone());
+                    self.master_volume_pct = 100.0;
+                    master_changed = true;
+                }
+                if slider_resp.drag_stopped() {
+                    master_drag_stopped = true;
+                }
+                components::icon_widget(ui, Icon::Volume, 13.0, TEXT_SECONDARY)
+                    .on_hover_text("Preview master volume (persisted; double-click to reset)");
+
+                if inner_w >= 540.0 {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(caption)
+                            .font(font_regular(11.5))
+                            .color(caption_color),
+                    );
+                }
             });
 
             ui.add_space(SPACE_2);
@@ -1876,7 +3005,11 @@ impl ClipEditor {
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(col_w);
-                                    render_audio_track_cell(ui, track, col_w);
+                                    let ev = render_audio_track_cell(ui, track, col_w);
+                                    track_drag_started |= ev.drag_started;
+                                    track_drag_stopped |= ev.drag_stopped;
+                                    track_double_clicked |= ev.double_clicked;
+                                    track_mute_toggled |= ev.mute_toggled;
                                 },
                             );
                         }
@@ -1888,13 +3021,51 @@ impl ClipEditor {
                     if idx > 0 {
                         ui.add_space(SPACE_2);
                     }
-                    render_audio_track_cell(ui, track, inner_w);
+                    let ev = render_audio_track_cell(ui, track, inner_w);
+                    track_drag_started |= ev.drag_started;
+                    track_drag_stopped |= ev.drag_stopped;
+                    track_double_clicked |= ev.double_clicked;
+                    track_mute_toggled |= ev.mute_toggled;
                 }
             }
         });
+
+        // Coalesce continuous master/track slider drags into single undo entries.
+        if master_drag_started && self.active_master_drag_snapshot.is_none() {
+            self.active_master_drag_snapshot = Some(pre_panel_snapshot.clone());
+        }
+        if master_drag_stopped {
+            if let Some(before) = self.active_master_drag_snapshot.take() {
+                let after = self.capture_snapshot();
+                self.history.push_change(before, &after);
+            }
+        }
+        if track_drag_started && self.active_track_drag_snapshot.is_none() {
+            self.active_track_drag_snapshot = Some(pre_panel_snapshot.clone());
+        }
+        if track_drag_stopped {
+            if let Some(before) = self.active_track_drag_snapshot.take() {
+                let after = self.capture_snapshot();
+                self.history.push_change(before, &after);
+            }
+        }
+        if track_mute_toggled || track_double_clicked {
+            let after = self.capture_snapshot();
+            self.history.push_change(pre_panel_snapshot, &after);
+        } else if let Some(before) = discrete_edit_before {
+            let after = self.capture_snapshot();
+            self.history.push_change(before, &after);
+        }
+        if master_changed {
+            self.mark_preferences_dirty();
+        }
     }
 
     fn render_compress_options_strip(&mut self, ui: &mut Ui, clip: &LibraryClip) {
+        let before = self.capture_snapshot();
+        let mut prefs_changed = false;
+        let mut history_changed = false;
+
         Frame::NONE
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -1919,20 +3090,27 @@ impl ClipEditor {
                         "editor_compress_preset",
                         &mut self.compress_preset,
                         &[
-                            (CompressPreset::DiscordFree, "9.5 MB"),
-                            (CompressPreset::Target25Mb, "25 MB"),
-                            (CompressPreset::DiscordNitro, "48 MB"),
+                            (EditorCompressionPreset::DiscordFree, "9.5 MB"),
+                            (EditorCompressionPreset::Target25Mb, "25 MB"),
+                            (EditorCompressionPreset::DiscordNitro, "48 MB"),
                         ],
                     ) {
+                        self.custom_target_mb = None;
                         self.target_mb = self.compress_preset.target_mb();
+                        prefs_changed = true;
+                        history_changed = true;
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
-                        let _ = components::toggle_switch(ui, &mut self.compress_mix_audio)
+                        if components::toggle_switch(ui, &mut self.compress_mix_audio)
                             .on_hover_text(
                                 "Mix all active audio tracks into a single stereo track for higher video bitrate",
-                            );
+                            )
+                            .changed()
+                        {
+                            history_changed = true;
+                        }
                         ui.label(
                             RichText::new("Mix audio")
                                 .font(font_medium(12.0))
@@ -1941,8 +3119,12 @@ impl ClipEditor {
 
                         ui.add_space(SPACE_2);
 
-                        let _ = components::toggle_switch(ui, &mut self.compress_use_trim)
-                            .on_hover_text("Compress only the active [In, Out] trim selection");
+                        if components::toggle_switch(ui, &mut self.compress_use_trim)
+                            .on_hover_text("Compress only the active [In, Out] trim selection")
+                            .changed()
+                        {
+                            history_changed = true;
+                        }
                         ui.label(
                             RichText::new("Use trim")
                                 .font(font_medium(12.0))
@@ -1953,7 +3135,37 @@ impl ClipEditor {
 
                 ui.add_space(6.0);
 
-                // Row 2: Live `calculate_compression_plan` monospace preview
+                // Row 2: Preferred export mode (persisted in EditorPreferences)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                    ui.label(
+                        RichText::new("Export mode")
+                            .font(font_medium(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                    if components::segmented_control(
+                        ui,
+                        "editor_export_mode",
+                        &mut self.export_mode,
+                        &[
+                            (EditorExportMode::Lossless, "Lossless"),
+                            (EditorExportMode::Precise, "Precise"),
+                            (EditorExportMode::Compress, "Compress"),
+                        ],
+                    ) {
+                        match self.export_mode {
+                            EditorExportMode::Lossless => self.snap_in_to_keyframe = true,
+                            EditorExportMode::Precise => self.snap_in_to_keyframe = false,
+                            EditorExportMode::Compress => {}
+                        }
+                        prefs_changed = true;
+                        history_changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Row 3: Live `calculate_compression_plan` monospace preview
                 match self.compute_live_compression_plan(clip) {
                     Ok(plan) => {
                         let audio_desc = if plan.output_audio_tracks == 0 {
@@ -1985,6 +3197,14 @@ impl ClipEditor {
                     }
                 }
             });
+
+        if history_changed {
+            let after = self.capture_snapshot();
+            self.history.push_change(before, &after);
+        }
+        if prefs_changed {
+            self.mark_preferences_dirty();
+        }
     }
 
     fn render_bottom_action_bar(
@@ -2076,7 +3296,11 @@ impl ClipEditor {
         )
         .clicked()
         {
+            let before = self.capture_snapshot();
             self.loop_selection = !self.loop_selection;
+            let after = self.capture_snapshot();
+            self.history.push_change(before, &after);
+            self.mark_preferences_dirty();
             self.sync_audio_params();
         }
 
@@ -2109,14 +3333,14 @@ impl ClipEditor {
             .on_hover_text("Set trim In point to current playhead (I)")
             .clicked()
         {
-            self.set_trim_in_at_playhead(clip);
+            self.set_trim_in_at_playhead(clip, ctx);
         }
 
         if components::ghost_button(ui, None, "Set Out")
             .on_hover_text("Set trim Out point to current playhead (O)")
             .clicked()
         {
-            self.set_trim_out_at_playhead(clip);
+            self.set_trim_out_at_playhead(clip, ctx);
         }
     }
 
@@ -2240,9 +3464,9 @@ impl ClipEditor {
             render_inline_compress_progress(ui, prog, &out_name);
         } else {
             let comp_label = if compact_compress {
-                self.compress_preset.compact_button_label()
+                preset_compact_button_label(self.compress_preset)
             } else {
-                self.compress_preset.button_label()
+                preset_button_label(self.compress_preset)
             };
             if components::secondary_button(ui, Some(Icon::Sparkles), comp_label)
                 .on_hover_text(format!(
@@ -2271,8 +3495,15 @@ impl ClipEditor {
     }
 
     fn render_trim_export_cta(&mut self, ui: &mut Ui, clip: &LibraryClip, ctx: &Context) {
-        let busy_trim = self.active_trim.is_some();
-        let trim_label = if busy_trim { "Exporting…" } else { "Export" };
+        let busy = self.active_trim.is_some() || self.active_compress.is_some();
+        let is_compress_mode = self.export_mode == EditorExportMode::Compress;
+        let trim_label = if self.active_trim.is_some() {
+            "Exporting…"
+        } else if is_compress_mode {
+            "Compress"
+        } else {
+            "Export"
+        };
         let trim_tip = if let Some(ref job) = self.active_trim {
             let out_name = job
                 .output_path
@@ -2280,20 +3511,37 @@ impl ClipEditor {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             format!("Exporting '{out_name}'…")
-        } else if self.snap_in_to_keyframe {
+        } else if is_compress_mode {
+            format!(
+                "Export compressed clip under {:.1} MB (preferred export mode)",
+                self.target_mb
+            )
+        } else if self.snap_in_to_keyframe || self.export_mode == EditorExportMode::Lossless {
             "Export lossless keyframe-aligned [In, Out] trim with enabled audio tracks".to_string()
         } else {
             "Export precise [In, Out] trim with enabled audio tracks".to_string()
         };
         let trim_clicked = ui
-            .add_enabled_ui(!busy_trim, |ui| {
-                components::primary_button(ui, Some(Icon::Download), trim_label)
-                    .on_hover_text(trim_tip)
-                    .clicked()
+            .add_enabled_ui(!busy, |ui| {
+                components::primary_button(
+                    ui,
+                    Some(if is_compress_mode {
+                        Icon::Sparkles
+                    } else {
+                        Icon::Download
+                    }),
+                    trim_label,
+                )
+                .on_hover_text(trim_tip)
+                .clicked()
             })
             .inner;
         if trim_clicked {
-            self.start_trim_export(clip, ctx);
+            if is_compress_mode {
+                self.start_compress_export(clip, ctx);
+            } else {
+                self.start_trim_export(clip, ctx);
+            }
         }
     }
 
@@ -2546,7 +3794,59 @@ fn render_trim_badge(ui: &mut Ui, label: &str, value: &str, value_color: Color32
     }
 }
 
-fn render_audio_track_cell(ui: &mut Ui, track: &mut TrackMixerState, cell_w: f32) {
+fn favorite_star_button(ui: &mut Ui, is_favorite: bool, tooltip: &str) -> egui::Response {
+    let desired = Vec2::splat(28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool_responsive(response.id.with("fav_hot"), response.hovered());
+        let bg = if is_favorite {
+            ACCENT_SOFT
+        } else {
+            Color32::TRANSPARENT.lerp_to_gamma(BG_CONTROL, hover_t)
+        };
+        let border = if is_favorite {
+            ACCENT_BORDER
+        } else {
+            Color32::TRANSPARENT.lerp_to_gamma(BORDER_SUBTLE, hover_t)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CORNER_SM,
+            bg,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        if is_favorite {
+            components::paint_star_filled(painter, rect.center(), 7.2, ACCENT);
+        } else {
+            let col = TEXT_SECONDARY.lerp_to_gamma(TEXT_PRIMARY, hover_t);
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+            components::paint_icon(painter, icon_rect, Icon::Star, col, 1.5);
+        }
+    }
+    response.on_hover_text(tooltip)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TrackCellEvents {
+    drag_started: bool,
+    drag_stopped: bool,
+    double_clicked: bool,
+    mute_toggled: bool,
+}
+
+fn render_audio_track_cell(
+    ui: &mut Ui,
+    track: &mut TrackMixerState,
+    cell_w: f32,
+) -> TrackCellEvents {
+    let mut ev = TrackCellEvents::default();
     let (active_icon, muted_icon) = track_semantic_icons(track.info.kind);
     let is_active = track.is_active();
     let display_icon = if track.muted { muted_icon } else { active_icon };
@@ -2631,6 +3931,7 @@ fn render_audio_track_cell(ui: &mut Ui, track: &mut TrackMixerState, cell_w: f32
                 .clicked()
                 {
                     track.muted = !track.muted;
+                    ev.mute_toggled = true;
                 }
                 right_ui.label(text_mono(pct_text, 11.5, pct_color));
                 right_ui.cursor().right()
@@ -2681,14 +3982,23 @@ fn render_audio_track_cell(ui: &mut Ui, track: &mut TrackMixerState, cell_w: f32
                     0.0..=200.0,
                     slider_w,
                 );
+                if resp.drag_started() {
+                    ev.drag_started = true;
+                }
                 if resp.changed() {
                     track.volume_pct = track.volume_pct.round();
                 }
                 if resp.double_clicked() {
                     track.volume_pct = 100.0;
+                    ev.double_clicked = true;
+                }
+                if resp.drag_stopped() {
+                    ev.drag_stopped = true;
                 }
             });
         });
+
+    ev
 }
 
 fn render_inline_compress_progress(ui: &mut Ui, progress: f32, output_filename: &str) {
@@ -3234,7 +4544,7 @@ mod tests {
             assert!(!out.shapes.is_empty());
         }
 
-        // 2. Loaded 3-track clip fits cleanly above the fold at both 1280×800 and 1024×700
+        // 2. Loaded 3-track clip fits cleanly above the fold at 1024×700, 1280×800, 1920×1080, 2560×1440
         let mut editor = ClipEditor::new();
         let clip = make_test_clip(PathBuf::from("2026-12-15_22-10-00_Valorant.mp4"), 30.0);
         editor.tracks = clip
@@ -3249,7 +4559,13 @@ mod tests {
 
         for (w, h, show_opts, upload_prog) in [
             (940.0, 620.0 - crate::ui::header::HEIGHT, false, None),
+            (1024.0, 700.0 - crate::ui::header::HEIGHT, false, None),
+            (1024.0, 700.0 - crate::ui::header::HEIGHT, true, None),
             (1280.0, 800.0 - crate::ui::header::HEIGHT, false, None),
+            (1280.0, 800.0 - crate::ui::header::HEIGHT, true, None),
+            (1920.0, 1080.0 - crate::ui::header::HEIGHT, false, None),
+            (1920.0, 1080.0 - crate::ui::header::HEIGHT, true, None),
+            (2560.0, 1440.0 - crate::ui::header::HEIGHT, false, None),
             (1080.0, 800.0, true, None),
             (1080.0, 800.0, false, Some(0.48)),
             (824.0, 700.0, false, None),
@@ -3432,13 +4748,16 @@ mod tests {
             }],
         );
         assert!(editor.is_playing());
-        assert!(editor.playback_stream.is_some());
+        assert!(editor.playback_buffering);
+        let gen_after_play = editor.stream_generation;
+        assert!(gen_after_play > 0);
 
-        // Seeking while playing updates playhead, restarts stream cleanly, and remains playing.
+        // Seeking while playing updates playhead, bumps stream generation, and remains playing.
         editor.seek_to_timestamp(7.5, &ctx);
         assert!(editor.is_playing());
+        assert!(editor.playback_buffering);
         assert!((editor.playhead_secs - 7.5).abs() < 1e-6);
-        assert!(editor.playback_stream.is_some());
+        assert!(editor.stream_generation > gen_after_play);
 
         // Clicking video viewport again pauses playback cleanly.
         run(
@@ -3460,6 +4779,383 @@ mod tests {
             }],
         );
         assert!(!editor.is_playing());
-        assert!(editor.playback_stream.is_none());
+        assert!(!editor.playback_buffering);
+    }
+
+    #[test]
+    fn stale_preview_frames_are_strictly_rejected_across_seeks_clips_and_playback() {
+        let ctx = Context::default();
+        let mut editor = ClipEditor::new();
+        let path_a = PathBuf::from("/tmp/clip_a.mp4");
+        let path_b = PathBuf::from("/tmp/clip_b.mp4");
+        editor.clip = Some(make_test_clip(path_a.clone(), 20.0));
+        editor.trim_out_secs = 20.0;
+        editor.seek_generation = 5;
+        editor.min_valid_request_id = 10;
+        editor.last_request_id = 12;
+
+        let make_frame = |gen: u64, req_id: u64, path: &Path, ts: f64| DecodedPreview {
+            generation: gen,
+            request_id: req_id,
+            clip_path: path.to_path_buf(),
+            timestamp_secs: ts,
+            image: Ok(ColorImage::filled([4, 4], Color32::WHITE)),
+        };
+
+        // 1. Outdated generation rejected.
+        assert!(!editor.apply_decoded_preview(make_frame(4, 12, &path_a, 1.0), &ctx));
+        assert!(!editor.has_preview_frame());
+
+        // 2. Wrong clip path rejected.
+        assert!(!editor.apply_decoded_preview(make_frame(5, 12, &path_b, 2.0), &ctx));
+        assert!(!editor.has_preview_frame());
+
+        // 3. Stale request_id below min_valid_request_id rejected.
+        assert!(!editor.apply_decoded_preview(make_frame(5, 9, &path_a, 3.0), &ctx));
+        assert!(!editor.has_preview_frame());
+
+        // 4. Intermediate request_id while idle (not dragging) rejected so resting frame stays exact.
+        assert!(!editor.apply_decoded_preview(make_frame(5, 11, &path_a, 4.0), &ctx));
+        assert!(!editor.has_preview_frame());
+
+        // 5. While actively playing, single-frame preview results are always rejected.
+        editor.is_playing = true;
+        assert!(!editor.apply_decoded_preview(make_frame(5, 12, &path_a, 5.0), &ctx));
+        assert!(!editor.has_preview_frame());
+
+        // 6. Paused + exact generation + exact latest request_id + matching clip is accepted.
+        editor.is_playing = false;
+        assert!(editor.apply_decoded_preview(make_frame(5, 12, &path_a, 5.25), &ctx));
+        assert!(editor.has_preview_frame());
+        assert!((editor.preview_timestamp_secs() - 5.25).abs() < 1e-6);
+
+        // 7. During continuous scrub drag, newer frame within active generation is accepted,
+        //    and out-of-order older frame is rejected.
+        editor.drag_mode = TimelineDragMode::Playhead;
+        editor.last_request_id = 15;
+        assert!(editor.apply_decoded_preview(make_frame(5, 14, &path_a, 6.0), &ctx));
+        assert!((editor.preview_timestamp_secs() - 6.0).abs() < 1e-6);
+        assert!(!editor.apply_decoded_preview(make_frame(5, 13, &path_a, 4.5), &ctx));
+        assert!((editor.preview_timestamp_secs() - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rapid_seeking_restarts_short_loop_wrap_and_open_close_cycles_stay_isolated() {
+        let ctx = Context::default();
+        let mut editor = ClipEditor::new();
+        let p1 = PathBuf::from("/tmp/loop_clip_1.mp4");
+        let p2 = PathBuf::from("/tmp/loop_clip_2.mp4");
+
+        // Rapid open/close cycles cleanly reset state and bump generations without leaking frames.
+        let mut prev_gen = editor.seek_generation;
+        for i in 0..5 {
+            let p = if i % 2 == 0 { &p1 } else { &p2 };
+            let clip = make_test_clip(p.clone(), 10.0);
+            editor.open_clip(clip, &ctx);
+            assert!(editor.has_open_clip());
+            assert!(editor.seek_generation > prev_gen);
+            prev_gen = editor.seek_generation;
+            assert!(!editor.can_undo());
+            assert!(!editor.can_redo());
+
+            editor.close_if_path(p);
+            assert!(!editor.has_open_clip());
+            assert!(editor.preview_texture.is_none());
+            assert!(editor.seek_generation > prev_gen);
+            prev_gen = editor.seek_generation;
+        }
+
+        // Ultra-short trim loop (0.25s): generation-tagged frame poll never leaks pre-wrap frames.
+        let clip = make_test_clip(p1.clone(), 10.0);
+        editor.clip = Some(clip);
+        editor.trim_in_secs = 2.0;
+        editor.trim_out_secs = 2.25;
+        editor.playhead_secs = 2.22;
+        editor.loop_selection = true;
+        editor.is_playing = true;
+        assert!(editor.tick_playback(0.05));
+        assert!((editor.playhead_secs - 2.02).abs() < 1e-6);
+
+        // Rapid seeks bump both seek_generation and stream_generation monotonically.
+        let mut last_stream_gen = editor.stream_generation;
+        for ts in [1.0, 5.5, 2.0, 9.9, 0.0, 4.2] {
+            editor.seek_to_timestamp(ts, &ctx);
+            assert!(editor.stream_generation > last_stream_gen);
+            last_stream_gen = editor.stream_generation;
+            assert!((editor.playhead_secs - ts).abs() < 1e-6);
+            assert!(editor.playback_buffering);
+        }
+
+        // Repeated play/pause restarts stay clean and never advance while buffering.
+        for _ in 0..4 {
+            editor.stop_playback();
+            assert!(!editor.is_playing());
+            editor.toggle_play_pause(&ctx);
+            assert!(editor.is_playing());
+            assert!(editor.playback_buffering);
+            assert!(editor.stream_generation > last_stream_gen);
+            last_stream_gen = editor.stream_generation;
+        }
+
+        // Verify worker rejects frames tagged with old generation even for short 0.25s loops.
+        let (tx, rx) = bounded::<StreamedVideoFrame>(8);
+        let old_gen = last_stream_gen - 1;
+        tx.send(StreamedVideoFrame::Frame {
+            generation: old_gen,
+            timestamp_secs: 2.24,
+            image: ColorImage::filled([2, 2], Color32::RED),
+        })
+        .unwrap();
+        tx.send(StreamedVideoFrame::Frame {
+            generation: last_stream_gen,
+            timestamp_secs: 2.01,
+            image: ColorImage::filled([2, 2], Color32::GREEN),
+        })
+        .unwrap();
+        editor.playback_worker.rx = rx;
+        editor.playback_worker.failed = false;
+        editor.playback_worker.queued = None;
+        let polled =
+            editor
+                .playback_worker
+                .poll_frame_for_timestamp(last_stream_gen, 2.20, true, None);
+        let (ts, img) = polled.expect("current generation frame should pass");
+        assert!((ts - 2.01).abs() < 1e-6);
+        assert_eq!(img[(0, 0)], Color32::GREEN);
+
+        // Verify PlaybackStreamParams publishes live playhead + buffering state atomically.
+        let params = PlaybackStreamParams::new(1.0, 5.0, true);
+        assert!(params.is_buffering());
+        params.update_playhead(3.25, false);
+        assert!(!params.is_buffering());
+        assert!((params.playhead_secs() - 3.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn undo_redo_history_tracks_edits_caps_at_100_coalesces_drags_and_resets_on_clip_switch() {
+        let ctx = Context::default();
+        let mut editor = ClipEditor::new();
+        let clip = make_test_clip(PathBuf::from("/tmp/hist_1.mp4"), 120.0);
+        editor.open_clip(clip, &ctx);
+        assert!(!editor.can_undo());
+        assert!(!editor.can_redo());
+
+        // No-op push is ignored.
+        let s0 = editor.capture_snapshot();
+        editor.history.push_change(s0.clone(), &s0);
+        assert_eq!(editor.history.undo_len(), 0);
+
+        // Trim edit + track mute + undo + redo.
+        editor.set_trim_range(10.0, 50.0);
+        let s1 = editor.capture_snapshot();
+        editor.history.push_change(s0, &s1);
+        editor.tracks[1].muted = true;
+        let s2 = editor.capture_snapshot();
+        editor.history.push_change(s1, &s2);
+        assert_eq!(editor.history.undo_len(), 2);
+
+        assert!(editor.undo(&ctx));
+        assert!(!editor.tracks[1].muted);
+        assert!((editor.trim_in_secs - 10.0).abs() < 1e-6);
+        assert_eq!(editor.history.redo_len(), 1);
+
+        assert!(editor.undo(&ctx));
+        assert!((editor.trim_in_secs - 0.0).abs() < 1e-6);
+        assert_eq!(editor.history.redo_len(), 2);
+
+        assert!(editor.redo(&ctx));
+        assert!((editor.trim_in_secs - 10.0).abs() < 1e-6);
+
+        // New edit clears redo stack.
+        let before_new = editor.capture_snapshot();
+        editor.tracks[0].volume_pct = 150.0;
+        let after_new = editor.capture_snapshot();
+        editor.history.push_change(before_new, &after_new);
+        assert_eq!(editor.history.redo_len(), 0);
+        assert!(!editor.can_redo());
+
+        // Drag coalescing produces ONE entry for multiple intermediate values.
+        let before_len = editor.history.undo_len();
+        editor.history.begin_drag(editor.capture_snapshot());
+        for v in [12.0, 14.0, 16.0, 18.0, 20.0] {
+            editor.set_trim_range(v, 50.0);
+        }
+        let after_drag = editor.capture_snapshot();
+        editor.history.commit_drag(&after_drag);
+        assert_eq!(editor.history.undo_len(), before_len + 1);
+        assert!(editor.undo(&ctx));
+        assert!((editor.trim_in_secs - 10.0).abs() < 1e-6);
+
+        // Cap at MAX_UNDO_HISTORY (100).
+        editor.history.reset();
+        for i in 1..=130 {
+            let before = editor.capture_snapshot();
+            editor.set_trim_range(i as f64 * 0.5, 110.0);
+            let after = editor.capture_snapshot();
+            editor.history.push_change(before, &after);
+        }
+        assert_eq!(editor.history.undo_len(), MAX_UNDO_HISTORY);
+
+        // Switching clips resets undo/redo history completely.
+        editor.open_clip(make_test_clip(PathBuf::from("/tmp/hist_2.mp4"), 30.0), &ctx);
+        assert!(!editor.can_undo());
+        assert!(!editor.can_redo());
+        assert_eq!(editor.history.undo_len(), 0);
+        assert_eq!(editor.history.redo_len(), 0);
+    }
+
+    #[test]
+    fn shortcuts_for_undo_redo_favorite_info_and_text_input_isolation() {
+        use crate::ui::theme::apply_cliprs_theme;
+
+        let ctx = Context::default();
+        apply_cliprs_theme(&ctx);
+
+        let mut editor = ClipEditor::new();
+        let path = PathBuf::from("/tmp/shortcuts_test.mp4");
+        editor.open_clip(make_test_clip(path.clone(), 20.0), &ctx);
+        editor.snap_in_to_keyframe = false;
+
+        let run_shortcut =
+            |editor: &mut ClipEditor, key: Key, mods: egui::Modifiers| -> Vec<EditorEvent> {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events: vec![
+                        egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: mods,
+                        },
+                        egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: false,
+                            repeat: false,
+                            modifiers: mods,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut emitted = Vec::new();
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(BG_CANVAS))
+                        .show(ui, |ui| {
+                            emitted = editor.show(ui, true, None);
+                        });
+                });
+                out.textures_delta.clear();
+                emitted
+            };
+
+        let primary_mods = egui::Modifiers {
+            command: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            ..egui::Modifiers::NONE
+        };
+        let redo_shift_mods = egui::Modifiers {
+            shift: true,
+            ..primary_mods
+        };
+
+        // `I` sets trim_in at 4.0s; Ctrl/Cmd+Z undoes; Ctrl/Cmd+Shift+Z redoes.
+        editor.playhead_secs = 4.0;
+        let _ = run_shortcut(&mut editor, Key::I, egui::Modifiers::NONE);
+        assert!((editor.trim_in_secs - 4.0).abs() < 1e-6);
+
+        let _ = run_shortcut(&mut editor, Key::Z, primary_mods);
+        assert!((editor.trim_in_secs - 0.0).abs() < 1e-6);
+
+        let _ = run_shortcut(&mut editor, Key::Z, redo_shift_mods);
+        assert!((editor.trim_in_secs - 4.0).abs() < 1e-6);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = run_shortcut(&mut editor, Key::Z, primary_mods);
+            assert!((editor.trim_in_secs - 0.0).abs() < 1e-6);
+            let _ = run_shortcut(&mut editor, Key::Y, primary_mods);
+            assert!((editor.trim_in_secs - 4.0).abs() < 1e-6);
+        }
+
+        // `F` toggles favorite.
+        let fav_ev = run_shortcut(&mut editor, Key::F, egui::Modifiers::NONE);
+        assert!(fav_ev
+            .iter()
+            .any(|e| matches!(e, EditorEvent::ToggleFavorite(p) if p == &path)));
+        assert!(editor.is_current_favorite);
+
+        // `Ctrl+I` / `Cmd+I` emits OpenClipInfo without changing trim_in.
+        editor.playhead_secs = 9.0;
+        let info_ev = run_shortcut(&mut editor, Key::I, primary_mods);
+        assert!(info_ev
+            .iter()
+            .any(|e| matches!(e, EditorEvent::OpenClipInfo(p) if p == &path)));
+        assert!((editor.trim_in_secs - 4.0).abs() < 1e-6);
+
+        // Text input focus (rename modal open) suppresses ALL shortcuts (`F`, `Ctrl+Z`, `Ctrl+I`).
+        editor.pending_rename = Some((path.clone(), "typing".to_string()));
+        let blocked_f = run_shortcut(&mut editor, Key::F, egui::Modifiers::NONE);
+        let blocked_i = run_shortcut(&mut editor, Key::I, primary_mods);
+        let _ = run_shortcut(&mut editor, Key::Z, primary_mods);
+        assert!(!blocked_f
+            .iter()
+            .any(|e| matches!(e, EditorEvent::ToggleFavorite(_))));
+        assert!(!blocked_i
+            .iter()
+            .any(|e| matches!(e, EditorEvent::OpenClipInfo(_))));
+        assert!((editor.trim_in_secs - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn editor_preferences_apply_without_carrying_temp_state_and_debounce_saves() {
+        let ctx = Context::default();
+        let mut editor = ClipEditor::new();
+        let prefs = EditorPreferences {
+            compression_preset: EditorCompressionPreset::Target25Mb,
+            custom_target_mb: None,
+            export_mode: EditorExportMode::Precise,
+            keyframe_snapping: false,
+            loop_selection: true,
+            preview_volume_pct: 65.0,
+        };
+        editor.apply_preferences(&prefs);
+        assert_eq!(editor.compress_preset, EditorCompressionPreset::Target25Mb);
+        assert_eq!(editor.export_mode, EditorExportMode::Precise);
+        assert!(!editor.snap_in_to_keyframe);
+        assert!(editor.loop_selection);
+        assert!((editor.master_volume_pct - 65.0).abs() < 1e-6);
+        assert!((editor.target_mb - 25.0).abs() < 1e-6);
+
+        // Temporary trim and per-track mutes do NOT carry over across clips, while preferences do.
+        editor.open_clip(make_test_clip(PathBuf::from("/tmp/pref_a.mp4"), 30.0), &ctx);
+        editor.set_trim_range(5.0, 15.0);
+        editor.tracks[0].muted = true;
+        editor.open_clip(make_test_clip(PathBuf::from("/tmp/pref_b.mp4"), 40.0), &ctx);
+        assert_eq!(editor.trim_in_secs, 0.0);
+        assert_eq!(editor.trim_out_secs, 40.0);
+        assert!(!editor.tracks[0].muted);
+        assert!(editor.loop_selection);
+        assert!(!editor.snap_in_to_keyframe);
+        assert!((editor.master_volume_pct - 65.0).abs() < 1e-6);
+
+        // Debounce prevents immediate config write on rapid edits.
+        editor.master_volume_pct = 80.0;
+        editor.mark_preferences_dirty();
+        let immediate = editor.poll_background(&ctx);
+        assert!(!immediate
+            .iter()
+            .any(|e| matches!(e, EditorEvent::SaveEditorPreferences(_))));
+
+        // Force flush once debounce window has elapsed.
+        editor.prefs_dirty_since =
+            Some(Instant::now() - PREF_SAVE_DEBOUNCE - Duration::from_millis(10));
+        let flushed = editor.poll_background(&ctx);
+        assert!(flushed.iter().any(|e| matches!(
+            e,
+            EditorEvent::SaveEditorPreferences(p) if (p.preview_volume_pct - 80.0).abs() < 1e-6
+        )));
     }
 }

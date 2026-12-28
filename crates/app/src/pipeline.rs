@@ -758,11 +758,7 @@ fn run_pipeline_worker(
         };
 
         frames += 1;
-        // Anchor the video backend's capture clock onto the shared A/V monotonic timeline on
-        // the first frame while preserving the capture source's exact frame-to-frame cadence.
-        let offset = *video_clock_offset_us
-            .get_or_insert_with(|| shared_clock.now_us().saturating_sub(frame.timestamp_us));
-        frame.timestamp_us = frame.timestamp_us.saturating_add(offset).max(0);
+        let raw_timestamp_us = frame.timestamp_us;
 
         if !encoder_initialized {
             if let Err(err) = encoder.init(
@@ -807,6 +803,20 @@ fn run_pipeline_worker(
                 fps = config.capture.fps,
                 "video encoder initialized"
             );
+            drop(m);
+
+            // Anchor frame 0 just one frame interval before the post-init clock so the
+            // ~90–125 ms hardware encoder initialization never creates a fake gap between
+            // frame 0 and frame 1 (which skews short-clip mean FPS down to 57–59 fps).
+            let interval_us = (1_000_000i64 / i64::from(config.capture.fps.max(1))).max(1);
+            frame.timestamp_us = shared_clock.now_us().saturating_sub(interval_us).max(0);
+            video_clock_offset_us = None;
+        } else {
+            // Anchor the video backend's capture clock onto the shared A/V monotonic timeline
+            // starting on the first post-init frame while preserving exact frame-to-frame cadence.
+            let offset = *video_clock_offset_us
+                .get_or_insert_with(|| shared_clock.now_us().saturating_sub(raw_timestamp_us));
+            frame.timestamp_us = raw_timestamp_us.saturating_add(offset).max(0);
         }
 
         if keyframe_requested.swap(false, Ordering::AcqRel) {

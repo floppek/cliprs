@@ -135,6 +135,184 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
     }
 }
 
+/// Encode raw RGBA8 pixels into a standard Win32 `CF_DIB` payload (40-byte `BITMAPINFOHEADER`,
+/// 32-bit uncompressed `BI_RGB`, bottom-up rows, BGRA byte order).
+pub fn build_cf_dib_bgra_payload(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return Err(ClipError::InvalidArgument(
+            "image clipboard dimensions must be non-zero".to_string(),
+        ));
+    }
+    let w_i32 = i32::try_from(width).map_err(|_| {
+        ClipError::InvalidArgument(format!("image width exceeds Win32 DIB limit: {width}"))
+    })?;
+    let h_i32 = i32::try_from(height).map_err(|_| {
+        ClipError::InvalidArgument(format!("image height exceeds Win32 DIB limit: {height}"))
+    })?;
+    let row_bytes = (width as usize).checked_mul(4).ok_or_else(|| {
+        ClipError::InvalidArgument("image row size overflow for clipboard copy".to_string())
+    })?;
+    let pixel_bytes = row_bytes.checked_mul(height as usize).ok_or_else(|| {
+        ClipError::InvalidArgument("image buffer size overflow for clipboard copy".to_string())
+    })?;
+    let pixel_bytes_u32 = u32::try_from(pixel_bytes).map_err(|_| {
+        ClipError::InvalidArgument("image buffer exceeds Win32 DIB size limit".to_string())
+    })?;
+    if rgba.len() != pixel_bytes {
+        return Err(ClipError::InvalidArgument(format!(
+            "RGBA buffer length {} does not match {}x{}x4 ({pixel_bytes})",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
+
+    const HEADER_LEN: usize = 40;
+    let mut out = Vec::with_capacity(HEADER_LEN + pixel_bytes);
+    out.extend_from_slice(&(HEADER_LEN as u32).to_le_bytes()); // biSize
+    out.extend_from_slice(&w_i32.to_le_bytes()); // biWidth
+    out.extend_from_slice(&h_i32.to_le_bytes()); // biHeight (+ = bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    out.extend_from_slice(&pixel_bytes_u32.to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    // Write rows bottom-to-top, converting RGBA -> BGRA for universal Windows paste compatibility.
+    for dst_y in 0..height as usize {
+        let src_y = height as usize - 1 - dst_y;
+        let row_start = src_y * row_bytes;
+        let src_row = &rgba[row_start..row_start + row_bytes];
+        for px in src_row.chunks_exact(4) {
+            out.push(px[2]); // B
+            out.push(px[1]); // G
+            out.push(px[0]); // R
+            out.push(px[3]); // A
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    use image::{ColorType, ImageEncoder};
+    if width == 0 || height == 0 {
+        return Err(ClipError::InvalidArgument(
+            "image clipboard dimensions must be non-zero".to_string(),
+        ));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            ClipError::InvalidArgument("image buffer size overflow for PNG encoding".to_string())
+        })?;
+    if rgba.len() != expected {
+        return Err(ClipError::InvalidArgument(format!(
+            "RGBA buffer length {} does not match {}x{}x4 ({expected})",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(rgba, width, height, ColorType::Rgba8.into())
+        .map_err(|err| ClipError::Config(format!("failed to encode clipboard PNG: {err}")))?;
+    Ok(png_bytes)
+}
+
+/// Copy an RGBA8 image directly onto the OS clipboard so pasting into Discord, Slack, Paint,
+/// Preview, or browsers inserts the image natively.
+pub fn copy_image_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let dib = build_cf_dib_bgra_payload(width, height, rgba)?;
+        windows_impl::copy_dib_to_clipboard(&dib)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let png_bytes = encode_rgba_png(width, height, rgba)?;
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path =
+            std::env::temp_dir().join(format!("cliprs-clipboard-{}-{n}.png", std::process::id()));
+        std::fs::write(&temp_path, &png_bytes).map_err(ClipError::Io)?;
+        let _guard = TempFileGuard(temp_path.clone());
+
+        let status = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(&temp_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(ClipError::Io)?;
+
+        if !status.success() {
+            return Err(ClipError::Config(format!(
+                "osascript image clipboard copy exited with status {status}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let png_bytes = encode_rgba_png(width, height, rgba)?;
+        for (cmd, args) in [
+            ("wl-copy", &["--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png"]),
+        ] {
+            if let Ok(mut child) = Command::new(cmd)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&png_bytes);
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(ClipError::PlatformUnsupported(
+            "no supported clipboard utility (wl-copy / xclip) found".to_string(),
+        ))
+    }
+}
+
 /// Copy plain UTF-8 text (such as a `nest.rip` share link) onto the system clipboard.
 pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
@@ -492,6 +670,46 @@ mod windows_impl {
         Ok(())
     }
 
+    pub fn copy_dib_to_clipboard(dib: &[u8]) -> Result<()> {
+        const CF_DIB_FORMAT_ID: u32 = 8;
+
+        // SAFETY: Allocates moveable global memory sized for the full CF_DIB payload.
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, dib.len()) }
+            .map_err(|err| ClipError::Config(format!("GlobalAlloc failed for CF_DIB: {err}")))?;
+        let mut hmem_guard = HGlobalGuard::new(hmem);
+
+        // SAFETY: `hmem` is a valid non-null moveable allocation of `dib.len()` bytes.
+        let locked = unsafe { GlobalLock(hmem) };
+        if locked.is_null() {
+            return Err(ClipError::Config(
+                "GlobalLock returned null for CF_DIB buffer".to_string(),
+            ));
+        }
+
+        // SAFETY: `locked` points to `dib.len()` writable bytes; `dib` does not overlap.
+        unsafe {
+            ptr::copy_nonoverlapping(dib.as_ptr(), locked.cast::<u8>(), dib.len());
+            let _ = GlobalUnlock(hmem);
+        }
+
+        // SAFETY: Opening clipboard for current task (no owner HWND) and closing via RAII guard.
+        unsafe { OpenClipboard(None) }
+            .map_err(|err| ClipError::Config(format!("OpenClipboard failed: {err}")))?;
+        let _clip_guard = ClipboardGuard;
+
+        // SAFETY: Clipboard is currently open by this thread.
+        unsafe { EmptyClipboard() }
+            .map_err(|err| ClipError::Config(format!("EmptyClipboard failed: {err}")))?;
+
+        // SAFETY: Transfers ownership of `hmem` to the Windows clipboard upon `Ok`.
+        unsafe { SetClipboardData(CF_DIB_FORMAT_ID, Some(HANDLE(hmem.0))) }
+            .map_err(|err| ClipError::Config(format!("SetClipboardData(CF_DIB) failed: {err}")))?;
+
+        // Per Win32 contract, the system now owns `hmem`; do not free it.
+        hmem_guard.disarm();
+        Ok(())
+    }
+
     pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
         let wide = build_unicode_clipboard_payload(text);
         let byte_len = wide.len().saturating_mul(size_of::<u16>());
@@ -737,6 +955,42 @@ mod tests {
         let expected: Vec<u16> = "https://nest.rip/f/abc".encode_utf16().collect();
         assert_eq!(&wide[..expected.len()], expected.as_slice());
         assert_eq!(wide.last().copied(), Some(0));
+    }
+
+    #[test]
+    fn cf_dib_payload_encodes_bottom_up_bgra_and_rejects_bad_dimensions() {
+        // 2x2 RGBA image:
+        // Row 0 (top):    Red (255,0,0,255),   Green (0,255,0,255)
+        // Row 1 (bottom): Blue (0,0,255,255),  White (255,255,255,128)
+        let rgba: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, // top row
+            0, 0, 255, 255, 255, 255, 255, 128, // bottom row
+        ];
+        let dib = build_cf_dib_bgra_payload(2, 2, &rgba).expect("valid cf_dib");
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16);
+
+        // First output row must be original bottom row (Blue, White) in BGRA order.
+        assert_eq!(
+            &dib[40..48],
+            &[255, 0, 0, 255, 255, 255, 255, 128],
+            "bottom row must come first in BGRA order"
+        );
+        // Second output row must be original top row (Red, Green) in BGRA order.
+        assert_eq!(
+            &dib[48..56],
+            &[0, 0, 255, 255, 0, 255, 0, 255],
+            "top row must come last in BGRA order"
+        );
+
+        assert!(build_cf_dib_bgra_payload(0, 2, &[]).is_err());
+        assert!(build_cf_dib_bgra_payload(2, 2, &[0; 12]).is_err());
     }
 
     #[test]

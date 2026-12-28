@@ -1339,3 +1339,742 @@ fn trim_webm_to_mp4_reports_exact_audio_samples_and_fast_start() {
     assert!(report.video_samples > 0);
     verify_ffmpeg_decodes_cleanly(&out_mp4);
 }
+
+// ============================================================================
+// v0.3.8 Playback, Seeking, Screenshot & Technical Metadata Regression Tests
+// ============================================================================
+
+const BARCODE_BITS: usize = 9; // Encodes frame indices 0..511 unambiguously.
+
+/// Generate tightly packed raw RGB24 frames encoding each frame's 0-based index as `BARCODE_BITS`
+/// high-contrast vertical stripes (black = 0, white = 1, MSB left). Survives YUV420p subsampling,
+/// BT.601/BT.709 matrix differences, lossy H.264/HEVC/VP9 compression, and downscaling.
+fn make_barcode_rgb24_frames(width: usize, height: usize, frame_count: usize) -> Vec<u8> {
+    let frame_bytes = width * height * 3;
+    let mut out = vec![0u8; frame_bytes * frame_count];
+    for f in 0..frame_count {
+        let frame = &mut out[f * frame_bytes..(f + 1) * frame_bytes];
+        // Precompute one row, then copy to every scanline.
+        let mut row = vec![0u8; width * 3];
+        for x in 0..width {
+            let bit_idx = (x * BARCODE_BITS) / width;
+            let bit_shift = BARCODE_BITS - 1 - bit_idx.min(BARCODE_BITS - 1);
+            let is_one = ((f >> bit_shift) & 1) == 1;
+            let v = if is_one { 235u8 } else { 16u8 };
+            row[x * 3] = v;
+            row[x * 3 + 1] = v;
+            row[x * 3 + 2] = v;
+        }
+        for y in 0..height {
+            frame[y * width * 3..(y + 1) * width * 3].copy_from_slice(&row);
+        }
+    }
+    out
+}
+
+/// Decode the 9-bit frame index encoded in a `PreviewFrame` produced from barcode frames.
+fn decode_frame_barcode(frame: &crate::PreviewFrame) -> usize {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    assert!(w >= BARCODE_BITS * 4 && h >= 4, "frame too small: {w}x{h}");
+    let y = h / 2;
+    let mut val = 0usize;
+    for bit_idx in 0..BARCODE_BITS {
+        let x = ((bit_idx * 2 + 1) * w) / (BARCODE_BITS * 2);
+        let p = (y * w + x) * 4;
+        let r = u32::from(frame.rgba[p]);
+        let g = u32::from(frame.rgba[p + 1]);
+        let b = u32::from(frame.rgba[p + 2]);
+        let luma = (r + g + b) / 3;
+        val = (val << 1) | usize::from(luma > 127);
+    }
+    val
+}
+
+fn encode_barcode_video(
+    output: &Path,
+    width: usize,
+    height: usize,
+    fps: u32,
+    frame_count: usize,
+    codec_args: &[&str],
+) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let raw = make_barcode_rgb24_frames(width, height, frame_count);
+    let size = format!("{width}x{height}");
+    let fps_str = fps.to_string();
+
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r",
+            &fps_str, "-i", "pipe:0",
+        ])
+        .args(codec_args)
+        .arg(output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ffmpeg barcode encoder");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(&raw).expect("write raw frames");
+    drop(stdin);
+
+    let out = child.wait_with_output().expect("wait ffmpeg");
+    assert!(
+        out.status.success(),
+        "ffmpeg barcode encode failed for '{}': {}",
+        output.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn playback_seek_and_continuous_h264_cfr_exact_barcodes() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let clip = dir.path().join("h264_cfr_barcode.mp4");
+    encode_barcode_video(
+        &clip,
+        360,
+        180,
+        30,
+        90,
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-movflags",
+            "+faststart",
+        ],
+    );
+
+    // 1. Continuous playback from 0.0 matches every single frame 0..90 monotonically.
+    let mut dec = crate::ContinuousVideoDecoder::open(&clip, 0.0, 360, 30.0).expect("open");
+    let mut last_ts = -1.0f64;
+    let mut seen = Vec::new();
+    while let Some(f) = dec.next_frame().expect("next_frame") {
+        assert!(
+            f.timestamp_secs > last_ts,
+            "non-monotonic timestamp: {} <= {last_ts}",
+            f.timestamp_secs
+        );
+        last_ts = f.timestamp_secs;
+        seen.push((decode_frame_barcode(&f.frame), f.timestamp_secs));
+    }
+    assert_eq!(seen.len(), 90, "expected all 90 frames in continuous play");
+    for (idx, &(code, ts)) in seen.iter().enumerate() {
+        assert_eq!(code, idx, "continuous frame {idx} decoded wrong barcode");
+        let expected_ts = idx as f64 / 30.0;
+        assert!(
+            (ts - expected_ts).abs() < 0.01,
+            "frame {idx} ts={ts} expected={expected_ts}"
+        );
+    }
+
+    // 2. Accurate seeking across GOP boundaries, repeated seeks, near-EOF, and past-EOF.
+    let seek_cases: &[(f64, usize)] = &[
+        (0.0, 0),
+        (15.0 / 30.0, 15),
+        (1.0, 30),
+        (57.0 / 30.0, 57),
+        (2.0, 60),
+        (75.0 / 30.0, 75),
+        (89.0 / 30.0, 89),
+        (3.0, 89),
+        (5.0, 89),
+        // Repeat earlier seeks rapidly (back/forth) to prove identical footage at same timestamp.
+        (15.0 / 30.0, 15),
+        (1.0, 30),
+        (0.0, 0),
+        (75.0 / 30.0, 75),
+    ];
+    for &(seek_secs, expected_idx) in seek_cases {
+        let mut sdec =
+            crate::ContinuousVideoDecoder::open(&clip, seek_secs, 360, 30.0).expect("seek open");
+        let first = sdec
+            .next_frame()
+            .expect("seek read")
+            .unwrap_or_else(|| panic!("expected frame at seek={seek_secs}"));
+        let code = decode_frame_barcode(&first.frame);
+        assert_eq!(
+            code, expected_idx,
+            "seek({seek_secs:.4}) landed on frame {code} (ts={:.4}), expected {expected_idx}",
+            first.timestamp_secs
+        );
+    }
+
+    // 3. Fast-forward skip (`next_frame_at_or_after`) lands at/after 1.5s (frame 45).
+    let mut ff = crate::ContinuousVideoDecoder::open(&clip, 0.0, 360, 30.0).expect("ff open");
+    let jumped = ff
+        .next_frame_at_or_after(1.5)
+        .expect("ff read")
+        .expect("ff frame");
+    assert_eq!(decode_frame_barcode(&jumped.frame), 45);
+    assert!((jumped.timestamp_secs - 1.5).abs() < 0.01);
+}
+
+#[test]
+fn playback_seek_h264_bframes_and_edit_list_exact_barcodes() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let clip = dir.path().join("h264_bframes.mp4");
+    encode_barcode_video(
+        &clip,
+        360,
+        180,
+        30,
+        60,
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+            "-bf",
+            "2",
+            "-movflags",
+            "+faststart",
+        ],
+    );
+
+    let mut dec = crate::ContinuousVideoDecoder::open(&clip, 0.0, 360, 30.0).expect("open");
+    let mut frames = Vec::new();
+    while let Some(f) = dec.next_frame().expect("read") {
+        frames.push((decode_frame_barcode(&f.frame), f.timestamp_secs));
+    }
+    assert_eq!(frames.len(), 60, "expected 60 B-frame H.264 frames");
+    for (idx, &(code, _)) in frames.iter().enumerate() {
+        assert_eq!(code, idx, "B-frame clip frame {idx} out of order");
+    }
+
+    for target_idx in [0usize, 7, 15, 29, 30, 44, 59] {
+        let seek_secs = target_idx as f64 / 30.0;
+        let mut sdec =
+            crate::ContinuousVideoDecoder::open(&clip, seek_secs, 360, 30.0).expect("seek");
+        let frame = sdec.next_frame().expect("read").expect("frame");
+        let code = decode_frame_barcode(&frame.frame);
+        assert_eq!(
+            code, target_idx,
+            "B-frame seek({seek_secs:.4}) got frame {code} (ts={:.4}), expected {target_idx}",
+            frame.timestamp_secs
+        );
+        // Thumbnail / full-resolution screenshot must also land on the exact same frame!
+        let shot =
+            crate::extract_full_resolution_frame_rgba(&clip, seek_secs).expect("bframe shot");
+        assert_eq!(
+            decode_frame_barcode(&shot),
+            target_idx,
+            "B-frame screenshot({seek_secs:.4}) landed on wrong frame"
+        );
+    }
+}
+
+#[test]
+fn playback_seek_h264_vfr_exact_timestamps_and_barcodes() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let raw = make_barcode_rgb24_frames(360, 180, 40);
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        "360x180",
+        "-r",
+        "30",
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "20",
+        "-bf",
+        "0",
+        "-f",
+        "h264",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn ffmpeg");
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(&raw).unwrap();
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success());
+    let aus = group_h264_annex_b_access_units(&out.stdout);
+    assert_eq!(aus.len(), 40);
+
+    // Mux with variable frame durations: even frames = 20ms, odd frames = 80ms (avg 20fps, 2.0s).
+    let ring = ReplayRingBuffer::new(BufferConfig {
+        duration_secs: 10,
+        max_memory_mb: 32,
+        pre_roll_margin_secs: 0,
+    });
+    let mut expected_pts_us = Vec::with_capacity(40);
+    let mut pts_us = 0i64;
+    for (idx, (is_keyframe, data)) in aus.into_iter().enumerate() {
+        let dur_us = if idx % 2 == 0 { 20_000u64 } else { 80_000u64 };
+        expected_pts_us.push(pts_us);
+        ring.push_video(EncodedVideoPacket {
+            pts_us,
+            dts_us: pts_us,
+            duration_us: dur_us,
+            is_keyframe,
+            codec: VideoCodec::H264,
+            width: 360,
+            height: 180,
+            data: Bytes::from(data),
+            codec_config: None,
+        });
+        pts_us += dur_us as i64;
+    }
+    let vfr_mp4 = dir.path().join("h264_vfr.mp4");
+    let snap = ring.snapshot_with_tag(None, None).expect("snapshot");
+    write_mp4_to_file(&snap, &vfr_mp4).expect("mux vfr");
+
+    // Continuous playback must report real VFR timestamps (NOT uniform 1/fps).
+    let mut dec = crate::ContinuousVideoDecoder::open(&vfr_mp4, 0.0, 360, 60.0).expect("open");
+    let mut idx = 0usize;
+    while let Some(f) = dec.next_frame().expect("read") {
+        let code = decode_frame_barcode(&f.frame);
+        let expected_secs = expected_pts_us[idx] as f64 / 1_000_000.0;
+        assert_eq!(code, idx, "VFR continuous frame {idx} mismatch");
+        assert!(
+            (f.timestamp_secs - expected_secs).abs() < 0.005,
+            "VFR frame {idx} ts={} expected={expected_secs}",
+            f.timestamp_secs
+        );
+        idx += 1;
+    }
+    assert_eq!(idx, 40);
+
+    // Seeking mid-VFR must land on exact frame at/after requested timestamp.
+    for target_idx in [0usize, 5, 11, 20, 27, 39] {
+        let seek_secs = expected_pts_us[target_idx] as f64 / 1_000_000.0;
+        let mut sdec =
+            crate::ContinuousVideoDecoder::open(&vfr_mp4, seek_secs, 360, 60.0).expect("seek");
+        let f = sdec.next_frame().expect("read").expect("frame");
+        assert_eq!(
+            decode_frame_barcode(&f.frame),
+            target_idx,
+            "VFR seek({seek_secs:.4}) got wrong frame"
+        );
+    }
+}
+
+#[test]
+fn thumbnail_and_screenshot_long_gop_over_240_frames() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let clip = dir.path().join("long_gop_300.mp4");
+    // Single IDR at frame 0, 300 frames @ 60fps = 5.0s GOP (exercises > 240 frame advance fix).
+    encode_barcode_video(
+        &clip,
+        360,
+        180,
+        60,
+        300,
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "600",
+            "-keyint_min",
+            "600",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-movflags",
+            "+faststart",
+        ],
+    );
+
+    let frame =
+        crate::extract_full_resolution_frame_rgba(&clip, 270.0 / 60.0).expect("extract frame 270");
+    assert_eq!((frame.width, frame.height), (360, 180));
+    assert_eq!(
+        decode_frame_barcode(&frame),
+        270,
+        "long GOP (>240 frames) stopped early instead of landing on frame 270"
+    );
+}
+
+#[test]
+fn full_resolution_screenshot_across_h264_hevc_and_webm() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+
+    // 1. H.264 1280x720 (exceeds 960px preview width — must NOT downscale!)
+    let h264_720 = dir.path().join("shot_720.mp4");
+    encode_barcode_video(
+        &h264_720,
+        1280,
+        720,
+        30,
+        60,
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+            "-bf",
+            "0",
+            "-movflags",
+            "+faststart",
+        ],
+    );
+    let shot_mid =
+        crate::extract_full_resolution_frame_rgba(&h264_720, 42.0 / 30.0).expect("720p mid");
+    assert_eq!((shot_mid.width, shot_mid.height), (1280, 720));
+    assert_eq!(decode_frame_barcode(&shot_mid), 42);
+
+    // Final frame at exact EOF timestamp must land on frame 59 (not frame 0 or 57).
+    let shot_end = crate::extract_full_resolution_frame_rgba(&h264_720, 2.0).expect("720p eof");
+    assert_eq!((shot_end.width, shot_end.height), (1280, 720));
+    assert_eq!(decode_frame_barcode(&shot_end), 59);
+
+    // Atomic PNG screenshot write preserves exact dimensions.
+    let png_path = dir.path().join("Screenshots").join("shot_720.png");
+    crate::save_screenshot_png(&h264_720, &png_path, 42.0 / 30.0).expect("save screenshot");
+    let loaded = image::open(&png_path).expect("open screenshot png");
+    assert_eq!((loaded.width(), loaded.height()), (1280, 720));
+
+    // 2. HEVC 640x360 (exercises MF -> rusty_h265 -> FFmpeg chain on Windows)
+    let hevc_clip = dir.path().join("shot_hevc.mp4");
+    encode_barcode_video(
+        &hevc_clip,
+        640,
+        360,
+        30,
+        30,
+        &[
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error:bframes=0:keyint=15",
+            "-pix_fmt",
+            "yuv420p",
+            "-tag:v",
+            "hvc1",
+            "-movflags",
+            "+faststart",
+        ],
+    );
+    let hevc_shot =
+        crate::extract_full_resolution_frame_rgba(&hevc_clip, 18.0 / 30.0).expect("hevc shot");
+    assert_eq!((hevc_shot.width, hevc_shot.height), (640, 360));
+    assert_eq!(decode_frame_barcode(&hevc_shot), 18);
+
+    // 3. WebM VP9 640x360 (exercises FFmpeg path & verifies near-EOF does NOT jump to frame 0!)
+    let webm_clip = dir.path().join("shot_vp9.webm");
+    encode_barcode_video(
+        &webm_clip,
+        640,
+        360,
+        30,
+        60,
+        &[
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "800k",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+            "-g",
+            "30",
+        ],
+    );
+    let webm_mid =
+        crate::extract_full_resolution_frame_rgba(&webm_clip, 33.0 / 30.0).expect("webm mid");
+    assert_eq!((webm_mid.width, webm_mid.height), (640, 360));
+    assert_eq!(decode_frame_barcode(&webm_mid), 33);
+
+    let webm_eof = crate::extract_full_resolution_frame_rgba(&webm_clip, 2.0).expect("webm eof");
+    assert_eq!((webm_eof.width, webm_eof.height), (640, 360));
+    let webm_eof_code = decode_frame_barcode(&webm_eof);
+    assert!(
+        webm_eof_code >= 55,
+        "WebM near-EOF jumped to frame {webm_eof_code} instead of staying near final frame 59"
+    );
+
+    // WebM continuous playback & mid-clip seek
+    let mut wdec =
+        crate::ContinuousVideoDecoder::open(&webm_clip, 1.0, 320, 30.0).expect("webm stream");
+    let wf = wdec.next_frame().expect("webm read").expect("webm frame");
+    assert_eq!((wf.frame.width, wf.frame.height), (320, 180));
+    let wcode = decode_frame_barcode(&wf.frame);
+    assert!(
+        (29..=31).contains(&wcode),
+        "WebM seek(1.0) landed on frame {wcode}"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn playback_hevc_builtin_seek_and_near_eof() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let hevc_clip = dir.path().join("builtin_hevc.mp4");
+    encode_barcode_video(
+        &hevc_clip,
+        360,
+        180,
+        15,
+        30,
+        &[
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=error:bframes=0:keyint=15",
+            "-pix_fmt",
+            "yuv420p",
+            "-tag:v",
+            "hvc1",
+            "-movflags",
+            "+faststart",
+        ],
+    );
+
+    for target_idx in [0usize, 5, 15, 29] {
+        let mut dec =
+            crate::hevc::HevcPreview::open(&hevc_clip, target_idx as f64 / 15.0, 360, 15.0)
+                .expect("open hevc");
+        let f = dec.next_frame().expect("read").expect("frame");
+        assert_eq!(decode_frame_barcode(&f.frame), target_idx);
+    }
+
+    // Past-EOF seek must emit final frame 29 rather than returning None.
+    let mut past = crate::hevc::HevcPreview::open(&hevc_clip, 5.0, 360, 15.0).expect("open eof");
+    let f = past.next_frame().expect("read").expect("final frame");
+    assert_eq!(decode_frame_barcode(&f.frame), 29);
+}
+
+#[test]
+fn probe_clip_details_reports_real_mp4_and_webm_metadata() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+
+    // 1. Multi-track MP4
+    let mp4 = dir.path().join("meta_test.mp4");
+    generate_real_multitrack_mp4(&mp4, 2, 640, 360, 30, 30);
+    let info = crate::probe_clip_details(&mp4).expect("probe mp4 details");
+    assert_eq!(info.container, "MP4");
+    assert!(info.major_brand.is_some());
+    assert_eq!(info.video_codec, VideoCodec::H264);
+    assert_eq!((info.width, info.height), (640, 360));
+    assert!(info.fps > 25.0 && info.fps < 35.0);
+    assert!(info.duration_secs > 1.8 && info.duration_secs < 2.2);
+    assert!(info.avg_bitrate_bps.is_some_and(|b| b > 10_000));
+    assert!(info.video_bitrate_bps.is_some_and(|b| b > 10_000));
+    assert!(!info.audio_tracks.is_empty());
+    for track in &info.audio_tracks {
+        assert_eq!(track.info.codec, AudioCodec::Aac);
+        assert_eq!(track.info.sample_rate, 48_000);
+        assert_eq!(track.info.channels, 2);
+        assert!(track.avg_bitrate_bps.is_some_and(|b| b > 1_000));
+    }
+
+    // 2. WebM with Opus audio
+    let webm = dir.path().join("meta_test.webm");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x180:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-ac",
+            "2",
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "400k",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+        ])
+        .arg(&webm)
+        .status()
+        .expect("generate webm");
+    assert!(status.success());
+
+    let winfo = crate::probe_clip_details(&webm).expect("probe webm details");
+    assert_eq!(winfo.container, "WebM");
+    assert_eq!(winfo.major_brand, None);
+    assert_eq!((winfo.width, winfo.height), (320, 180));
+    assert!(winfo.duration_secs > 1.8 && winfo.duration_secs < 2.2);
+    assert!(winfo.avg_bitrate_bps.is_some_and(|b| b > 10_000));
+    assert_eq!(winfo.audio_tracks.len(), 1);
+    assert_eq!(winfo.audio_tracks[0].info.codec, AudioCodec::Opus);
+    assert_eq!(winfo.audio_tracks[0].info.sample_rate, 48_000);
+    assert_eq!(winfo.audio_tracks[0].info.channels, 2);
+    assert!(winfo.audio_tracks[0]
+        .avg_bitrate_bps
+        .is_some_and(|b| b > 1_000));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn mf_nv12_decoder_preserves_rgb_color_order_and_display_crop() {
+    if !tool_available("ffmpeg") {
+        return;
+    }
+
+    let dir = tempdir().expect("tempdir");
+    // Pure red frame at 640x360 (360 is NOT a multiple of 16 -> coded height is 368, testing
+    // NV12 display-aperture crop so no green padding bar appears at bottom!).
+    let red_mp4 = dir.path().join("red_360.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=640x360:d=0.5:r=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&red_mp4)
+        .status()
+        .expect("encode red mp4");
+    assert!(st.success());
+
+    let mut dec = crate::ContinuousVideoDecoder::open(&red_mp4, 0.0, 320, 30.0).expect("open");
+    assert_eq!(dec.backend_name(), "windows-mf-nv12");
+    assert_eq!(dec.dimensions(), (320, 180));
+    let f = dec.next_frame().expect("read").expect("frame");
+    // Sample center pixel AND bottom row (must be pure red, NOT swapped blue or green pad bar).
+    for (label, y) in [("center", 90usize), ("bottom", 179usize)] {
+        let p = (y * 320 + 160) * 4;
+        let (r, g, b, a) = (
+            f.frame.rgba[p],
+            f.frame.rgba[p + 1],
+            f.frame.rgba[p + 2],
+            f.frame.rgba[p + 3],
+        );
+        assert!(
+            r > 200 && g < 45 && b < 45 && a == 255,
+            "NV12 {label} pixel unexpected RGBA=({r},{g},{b},{a})"
+        );
+    }
+
+    // Also test pure blue frame (confirms Cb/Cr aren't swapped).
+    let blue_mp4 = dir.path().join("blue_360.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=640x360:d=0.5:r=30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&blue_mp4)
+        .status()
+        .expect("encode blue mp4");
+    assert!(st.success());
+
+    let mut dec_b = crate::ContinuousVideoDecoder::open(&blue_mp4, 0.0, 320, 30.0).expect("open");
+    assert_eq!(dec_b.backend_name(), "windows-mf-nv12");
+    let fb = dec_b.next_frame().expect("read").expect("frame");
+    let p = (90 * 320 + 160) * 4;
+    let (r, g, b, a) = (
+        fb.frame.rgba[p],
+        fb.frame.rgba[p + 1],
+        fb.frame.rgba[p + 2],
+        fb.frame.rgba[p + 3],
+    );
+    assert!(
+        b > 200 && r < 45 && g < 45 && a == 255,
+        "NV12 blue pixel unexpected RGBA=({r},{g},{b},{a})"
+    );
+}

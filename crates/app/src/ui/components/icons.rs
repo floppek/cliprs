@@ -58,11 +58,15 @@ pub enum Icon {
     LogOut,
     Pencil,
     Info,
+    Camera,
+    Star,
+    Undo,
+    Redo,
 }
 
 impl Icon {
     /// Complete list of all icon variants (used for cmap verification, smoke tests, and galleries).
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 51] = [
         Self::LayoutGrid,
         Self::Film,
         Self::Scissors,
@@ -110,6 +114,10 @@ impl Icon {
         Self::LogOut,
         Self::Pencil,
         Self::Info,
+        Self::Camera,
+        Self::Star,
+        Self::Undo,
+        Self::Redo,
     ];
 
     /// Verified Unicode Private Use Area codepoint in bundled `lucide.ttf` (`lucide-static` v1.93.0).
@@ -163,6 +171,10 @@ impl Icon {
             Self::LogOut => '\u{E10E}',            // log-out
             Self::Pencil => '\u{E1F9}',            // pencil
             Self::Info => '\u{E0F9}',              // info
+            Self::Camera => '\u{E064}',            // camera
+            Self::Star => '\u{E176}',              // star
+            Self::Undo => '\u{E2A1}',              // undo-2
+            Self::Redo => '\u{E2A0}',              // redo-2
         }
     }
 
@@ -217,6 +229,10 @@ impl Icon {
             Self::LogOut => "log-out",
             Self::Pencil => "pencil",
             Self::Info => "info",
+            Self::Camera => "camera",
+            Self::Star => "star",
+            Self::Undo => "undo-2",
+            Self::Redo => "redo-2",
         }
     }
 

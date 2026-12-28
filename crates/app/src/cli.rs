@@ -19,8 +19,8 @@ use crate::nestrip::NestripClient;
 use crate::pipeline::RecordingPipeline;
 use crate::platform::copy_text_to_clipboard;
 use crate::ui::player::unique_derived_clip_path;
-use crate::ui::run_gui;
 use crate::ui::theme::{format_bitrate_bps, format_bytes};
+use crate::ui::{run_gui_with_options, GuiLaunchOptions};
 
 /// Top-level `cliprs` CLI arguments.
 #[derive(Debug, Parser)]
@@ -42,6 +42,11 @@ pub struct Cli {
     /// waits briefly for the previous process to release the single-instance lock.
     #[arg(long, global = true, hide = true, default_value_t = false)]
     pub handoff: bool,
+
+    /// Open the newest completed clip in the Editor upon launch (used for daemon-to-GUI handoff
+    /// and global shortcut triggers).
+    #[arg(long = "open-latest", global = true, default_value_t = false)]
+    pub open_latest: bool,
 
     /// Subcommand to execute.
     #[command(subcommand)]
@@ -266,7 +271,7 @@ pub fn execute(cli: Cli, base_config: AppConfig, config_path: PathBuf) -> Result
             run_info(&base_config, &config_path);
             Ok(())
         }
-        None if cli.minimized => run_daemon(
+        None if cli.minimized && !cli.open_latest => run_daemon(
             base_config,
             config_path,
             DaemonOptions {
@@ -274,7 +279,13 @@ pub fn execute(cli: Cli, base_config: AppConfig, config_path: PathBuf) -> Result
                 ..DaemonOptions::default()
             },
         ),
-        None => run_gui(base_config, config_path),
+        None => run_gui_with_options(
+            base_config,
+            config_path,
+            GuiLaunchOptions {
+                open_latest_clip: cli.open_latest,
+            },
+        ),
     }
 }
 
@@ -927,5 +938,36 @@ mod tests {
             uf.folder.as_deref(),
             Some("550e8400-e29b-41d4-a716-446655440000")
         );
+    }
+
+    #[test]
+    fn parses_open_latest_flag_and_handoff_combinations() {
+        let bare = Cli::try_parse_from(["cliprs"]).expect("parse bare");
+        assert!(!bare.open_latest);
+        assert!(!bare.handoff);
+
+        let open_latest =
+            Cli::try_parse_from(["cliprs", "--open-latest"]).expect("parse --open-latest");
+        assert!(open_latest.open_latest);
+        assert!(!open_latest.handoff);
+        assert!(open_latest.command.is_none());
+
+        let handoff =
+            Cli::try_parse_from(["cliprs", "--handoff", "--open-latest"]).expect("parse handoff");
+        assert!(handoff.open_latest);
+        assert!(handoff.handoff);
+        assert!(handoff.command.is_none());
+
+        let with_cfg = Cli::try_parse_from([
+            "cliprs",
+            "--config",
+            "custom.toml",
+            "--handoff",
+            "--open-latest",
+        ])
+        .expect("parse with config");
+        assert!(with_cfg.open_latest);
+        assert!(with_cfg.handoff);
+        assert_eq!(with_cfg.config, Some(PathBuf::from("custom.toml")));
     }
 }

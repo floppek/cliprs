@@ -16,11 +16,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cliprs_buffer::ExportReport;
+use cliprs_common::storage::{find_latest_completed_clip, is_completed_clip_file, CacheClearScope};
 use cliprs_common::{
-    AppConfig, AudioConfig, AudioTrackKind, CaptureTarget, ClipError, HotkeyConfig,
-    NestripAuthMode, NestripConfig, OverlayPosition, Result,
+    AppConfig, AudioConfig, AudioTrackKind, CaptureTarget, ClipError, EditorPreferences,
+    HotkeyConfig, NestripAuthMode, NestripConfig, OverlayPosition, Result,
 };
-use cliprs_editor::{compress_for_target, CompressOptions, CompressReport};
+use cliprs_editor::{
+    compress_for_target, probe_clip_details, ClipTechnicalInfo, CompressOptions, CompressReport,
+};
 #[cfg(test)]
 use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -51,7 +54,10 @@ use crate::platform::{
 };
 use crate::tray::{generate_tray_icon_rgba, TrayCommand, TrayDaemon, TrayStatus};
 use crate::ui::components::{icon_button, icon_widget, paint_icon, secondary_button, Icon};
-use crate::ui::library::{ActiveClipJobs, ClipLibrary, LibraryAction, LibraryClip};
+use crate::ui::library::{
+    build_clip_info, enrich_clip_info_with_details, ActiveClipJobs, ClipLibrary, LibraryAction,
+    LibraryClip,
+};
 use crate::ui::player::{unique_derived_clip_path, ClipEditor, EditorEvent};
 use crate::ui::settings::{
     needs_pipeline_restart, GeneralPreferencesPatch, NestripUiStatus, SettingsAction, SettingsView,
@@ -89,12 +95,26 @@ enum ToastKind {
     Error,
 }
 
+#[derive(Debug, Clone)]
+enum ToastAction {
+    OpenFolder(PathBuf),
+}
+
 struct Toast {
     kind: ToastKind,
     message: String,
     created_at: Instant,
     duration: Duration,
+    action: Option<ToastAction>,
 }
+
+/// Pending request to open the newest completed clip once library indexing finishes.
+struct PendingOpenLatest {
+    path: PathBuf,
+    requested_at: Instant,
+}
+
+const OPEN_LATEST_INDEX_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct QuickCompressJob {
     source_path: PathBuf,
@@ -129,6 +149,7 @@ enum BgCommand {
     SaveClip,
     ToggleRecording,
     RetryCapture,
+    OpenLatestClip,
 }
 
 /// Events emitted by `cliprs-bg-dispatch` to [`CliprsApp`] followed by `egui_ctx.request_repaint()`.
@@ -137,6 +158,8 @@ enum BgUiEvent {
     ClipSaved(ExportReport, Option<String>),
     ShowWindow,
     OpenLibrary,
+    OpenLatestClip(Option<PathBuf>),
+    SaveScreenshot,
     Quit,
     Toast(ToastKind, String),
     ShowInAppOverlay(OverlayNotification),
@@ -185,8 +208,24 @@ struct BgDispatchContext {
     egui_ctx: Context,
 }
 
+/// Options controlling initial GUI viewport and startup behavior.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GuiLaunchOptions {
+    /// Locate and open the newest completed clip in the Editor after startup.
+    pub open_latest_clip: bool,
+}
+
 /// Launch the native `eframe` / `egui` `cliprs` desktop application.
 pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
+    run_gui_with_options(config, config_path, GuiLaunchOptions::default())
+}
+
+/// Launch the native `eframe` / `egui` `cliprs` desktop application with explicit launch options.
+pub fn run_gui_with_options(
+    config: AppConfig,
+    config_path: PathBuf,
+    options: GuiLaunchOptions,
+) -> Result<()> {
     // Persist initial default config on first run so users can inspect or edit config.toml.
     if !config_path.exists() {
         if let Err(err) = config.save(&config_path) {
@@ -251,8 +290,11 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf) -> Result<()> {
         native_options,
         Box::new(move |cc| {
             let mut app = CliprsApp::new(cc, config, config_path);
-            if start_minimized {
+            if start_minimized && !options.open_latest_clip {
                 app.pending_start_minimized = true;
+            }
+            if options.open_latest_clip {
+                app.pending_startup_open_latest = true;
             }
             Ok(Box::new(app))
         }),
@@ -338,6 +380,10 @@ pub struct CliprsApp {
     settings: SettingsView,
     toast: Option<Toast>,
     hud_overlay: InAppOverlayState,
+    clip_info_modal: Option<components::ClipInfoData>,
+    clip_info_probe_rx: Option<(PathBuf, Receiver<Result<ClipTechnicalInfo>>)>,
+    pending_startup_open_latest: bool,
+    pending_open_latest: Option<PendingOpenLatest>,
     #[cfg(target_os = "macos")]
     screen_access_missing: bool,
     capture_retry_in_progress: bool,
@@ -367,6 +413,7 @@ impl CliprsApp {
                         message: format!("Capture unavailable: {err}"),
                         created_at: Instant::now(),
                         duration: Duration::from_secs(6),
+                        action: None,
                     });
                     Some(p)
                 }
@@ -378,6 +425,7 @@ impl CliprsApp {
                     message: format!("Pipeline init error: {err}"),
                     created_at: Instant::now(),
                     duration: Duration::from_secs(6),
+                    action: None,
                 });
                 None
             }
@@ -423,6 +471,7 @@ impl CliprsApp {
                 ),
                 created_at: Instant::now(),
                 duration: Duration::from_secs(8),
+                action: None,
             });
         }
         let save_hotkey_display = resolve_save_hotkey_display(&shared_hotkeys, &config);
@@ -516,6 +565,14 @@ impl CliprsApp {
         };
         let bg_worker = spawn_bg_dispatcher(bg_ctx);
 
+        let mut editor = ClipEditor::new();
+        editor.apply_preferences(&config.editor);
+        editor.set_screenshots_dir(config.effective_screenshots_dir());
+        editor.set_save_screenshot_hotkey(
+            (!config.hotkeys.save_screenshot.trim().is_empty())
+                .then(|| config.hotkeys.save_screenshot.clone()),
+        );
+
         Self {
             config,
             shared_config,
@@ -545,10 +602,14 @@ impl CliprsApp {
             active_nestrip_verify: None,
             active_upload: None,
             library,
-            editor: ClipEditor::new(),
+            editor,
             settings,
             toast: startup_toast,
             hud_overlay: InAppOverlayState::new(),
+            clip_info_modal: None,
+            clip_info_probe_rx: None,
+            pending_startup_open_latest: false,
+            pending_open_latest: None,
             #[cfg(target_os = "macos")]
             screen_access_missing: !cliprs_capture::has_screen_recording_permission(),
             capture_retry_in_progress: false,
@@ -584,7 +645,9 @@ impl CliprsApp {
 
     /// Load `clip` into the editor and switch the active view to [`ActiveTab::Editor`].
     pub fn open_clip_in_editor(&mut self, clip: LibraryClip, ctx: &Context) {
+        let is_fav = self.config.favorites.contains(&clip.metadata.path);
         self.editor.open_clip(clip, ctx);
+        self.editor.set_current_clip_favorite(is_fav);
         self.active_tab = ActiveTab::Editor;
     }
 
@@ -678,6 +741,10 @@ impl CliprsApp {
         self.config.hotkeys = new_hotkeys;
         self.sync_shared_config();
         self.settings.sync_hotkeys(&self.config.hotkeys);
+        self.editor.set_save_screenshot_hotkey(
+            (!self.config.hotkeys.save_screenshot.trim().is_empty())
+                .then(|| self.config.hotkeys.save_screenshot.clone()),
+        );
         let save_hotkey = self.save_hotkey_display();
         if let Some(ref mut tray) = self.tray {
             let status = if let Some(ref stats) = self.last_pipeline_stats {
@@ -731,6 +798,38 @@ impl CliprsApp {
         self.sync_shared_config();
     }
 
+    /// Persist [`EditorPreferences`] to `config.toml` WITHOUT restarting the recording pipeline.
+    fn apply_editor_preferences(&mut self, prefs: EditorPreferences, sync_editor: bool) {
+        if let Err(err) = prefs.validate() {
+            self.show_toast(
+                ToastKind::Error,
+                format!("Invalid editor preference: {err}"),
+            );
+            return;
+        }
+        if self.config.editor == prefs {
+            if sync_editor {
+                self.editor.apply_preferences(&prefs);
+            }
+            return;
+        }
+        let mut updated = self.config.clone();
+        updated.editor = prefs.clone();
+        if let Err(err) = updated.save(&self.config_path) {
+            self.show_toast(
+                ToastKind::Error,
+                format!("Failed to save editor preferences: {err}"),
+            );
+            return;
+        }
+        self.config.editor = prefs;
+        self.sync_shared_config();
+        self.settings.sync_editor_preferences(&self.config.editor);
+        if sync_editor {
+            self.editor.apply_preferences(&self.config.editor);
+        }
+    }
+
     fn sync_shared_nestrip(&self) {
         let mut shared = self.shared_nestrip.lock();
         shared.credentials = self.nestrip_credentials.clone();
@@ -754,7 +853,145 @@ impl CliprsApp {
             message: message.into(),
             created_at: Instant::now(),
             duration,
+            action: None,
         });
+    }
+
+    fn show_toast_with_folder(&mut self, message: impl Into<String>, folder_target: PathBuf) {
+        self.toast = Some(Toast {
+            kind: ToastKind::Success,
+            message: message.into(),
+            created_at: Instant::now(),
+            duration: Duration::from_secs(6),
+            action: Some(ToastAction::OpenFolder(folder_target)),
+        });
+    }
+
+    fn toggle_favorite_for_path(&mut self, path: PathBuf) {
+        let mut favorites = self.config.favorites.clone();
+        let is_now_fav = if favorites.remove(&path) {
+            false
+        } else {
+            favorites.insert(path.clone());
+            true
+        };
+        self.store_favorites(favorites);
+        if self.editor.current_clip_path() == Some(path.as_path()) {
+            self.editor.set_current_clip_favorite(is_now_fav);
+        }
+        if let Some(ref mut info) = self.clip_info_modal {
+            if info.file_path == path {
+                info.is_favorite = is_now_fav;
+            }
+        }
+    }
+
+    fn open_clip_info_for_library_clip(&mut self, clip: &LibraryClip, ctx: &Context) {
+        if self
+            .clip_info_modal
+            .as_ref()
+            .is_some_and(|info| info.file_path == clip.metadata.path)
+        {
+            return;
+        }
+        let is_fav = self.config.favorites.contains(&clip.metadata.path);
+        let info = build_clip_info(clip, is_fav);
+        let path = info.file_path.clone();
+        self.clip_info_modal = Some(info);
+        self.spawn_clip_info_details_probe(path, ctx);
+    }
+
+    fn open_clip_info_for_path(&mut self, path: &Path, ctx: &Context) {
+        if self
+            .clip_info_modal
+            .as_ref()
+            .is_some_and(|info| info.file_path == path)
+        {
+            return;
+        }
+        if let Some(clip) = self.library.find_by_path(path).cloned() {
+            self.open_clip_info_for_library_clip(&clip, ctx);
+            return;
+        }
+        let is_fav = self.config.favorites.contains(path);
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let recorded_at_label = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|t| {
+                let dt: chrono::DateTime<chrono::Local> = t.into();
+                dt.format("%b %d, %Y %H:%M:%S").to_string()
+            })
+            .unwrap_or_else(|_| "Unavailable".to_string());
+        self.clip_info_modal = Some(components::ClipInfoData {
+            filename,
+            game_name: None,
+            recorded_at_label,
+            duration_secs: None,
+            width: None,
+            height: None,
+            fps: None,
+            video_codec: None,
+            container: components::container_label_for_path(path),
+            average_bitrate_bps: None,
+            file_size_bytes,
+            file_path: path.to_path_buf(),
+            is_favorite: is_fav,
+            audio_tracks: Vec::new(),
+        });
+        self.spawn_clip_info_details_probe(path.to_path_buf(), ctx);
+    }
+
+    fn spawn_clip_info_details_probe(&mut self, path: PathBuf, ctx: &Context) {
+        let (tx, rx) = bounded::<Result<ClipTechnicalInfo>>(1);
+        let worker_path = path.clone();
+        let worker_ctx = ctx.clone();
+        let spawn_res = thread::Builder::new()
+            .name("cliprs-clip-info-probe".to_string())
+            .spawn(move || {
+                let res = probe_clip_details(&worker_path);
+                let _ = tx.send(res);
+                worker_ctx.request_repaint();
+            });
+        if spawn_res.is_ok() {
+            self.clip_info_probe_rx = Some((path, rx));
+            ctx.request_repaint_after(JOB_PROGRESS_REPAINT_INTERVAL);
+        }
+    }
+
+    fn close_clip_info_modal(&mut self) {
+        self.clip_info_modal = None;
+        self.clip_info_probe_rx = None;
+    }
+
+    fn handle_open_latest_clip_result(&mut self, path_opt: Option<PathBuf>, ctx: &Context) {
+        let hotkey = self.save_hotkey_display();
+        let path = match classify_open_latest_outcome(path_opt.as_deref(), &hotkey) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.pending_open_latest = None;
+                self.show_toast(ToastKind::Info, msg);
+                return;
+            }
+        };
+
+        if let Some(clip) = self.library.find_by_path(&path).cloned() {
+            self.pending_open_latest = None;
+            self.open_clip_in_editor(clip, ctx);
+            return;
+        }
+
+        // Index this single completed clip asynchronously without blocking the UI thread.
+        self.pending_open_latest = Some(PendingOpenLatest {
+            path: path.clone(),
+            requested_at: Instant::now(),
+        });
+        self.library
+            .index_saved(path, &self.config.output_dir, ctx.clone());
+        ctx.request_repaint_after(JOB_PROGRESS_REPAINT_INTERVAL);
     }
 
     fn trigger_save_clip(&mut self) {
@@ -855,17 +1092,27 @@ impl CliprsApp {
             if let Some(clip) = self.library.find_by_path(&item.path) {
                 let _ = std::fs::remove_file(&clip.thumbnail_path);
             }
+            if self
+                .clip_info_modal
+                .as_ref()
+                .is_some_and(|info| info.file_path == item.path)
+            {
+                self.close_clip_info_modal();
+            }
             self.library.remove_clip_by_path(&item.path);
             if self.config.favorites.contains(&item.path) {
                 let mut favorites = self.config.favorites.clone();
                 favorites.remove(&item.path);
                 self.store_favorites(favorites);
             }
+            self.settings.refresh_storage_usage();
         }
     }
 
     fn has_modal_open(&self) -> bool {
-        self.library.has_modal_open() || self.editor.has_modal_open()
+        self.clip_info_modal.is_some()
+            || self.library.has_modal_open()
+            || self.editor.has_modal_open()
     }
 
     fn rename_clip_safely(&mut self, old_path: &Path, new_stem: &str, ctx: &Context) {
@@ -886,9 +1133,25 @@ impl CliprsApp {
                     self.store_favorites(favorites);
                 }
                 if let Some(updated_clip) = self.library.apply_renamed_clip(old_path, &new_path) {
+                    if self
+                        .clip_info_modal
+                        .as_ref()
+                        .is_some_and(|info| info.file_path == old_path)
+                    {
+                        let is_fav = self.config.favorites.contains(&new_path);
+                        let info = build_clip_info(&updated_clip, is_fav);
+                        self.clip_info_modal = Some(info);
+                    }
                     self.editor
                         .update_open_clip_after_rename(old_path, updated_clip);
                 } else {
+                    if self
+                        .clip_info_modal
+                        .as_ref()
+                        .is_some_and(|info| info.file_path == old_path)
+                    {
+                        self.close_clip_info_modal();
+                    }
                     self.library
                         .request_scan(self.config.output_dir.clone(), ctx.clone());
                 }
@@ -901,7 +1164,29 @@ impl CliprsApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context, was_recording_hotkey: bool) {
-        if ctx.egui_wants_keyboard_input() || self.has_modal_open() || was_recording_hotkey {
+        if ctx.egui_wants_keyboard_input() || was_recording_hotkey {
+            return;
+        }
+
+        // Allow Ctrl+I (Windows/Linux) / Cmd+I (macOS) to toggle Clip Information cleanly.
+        if self.clip_info_modal.is_some() {
+            if consume_clip_info_shortcut(ctx) {
+                self.close_clip_info_modal();
+            }
+            return;
+        }
+
+        if self.has_modal_open() {
+            return;
+        }
+
+        if self.active_tab == ActiveTab::Editor
+            && self.editor.current_clip_path().is_some()
+            && consume_clip_info_shortcut(ctx)
+        {
+            if let Some(path) = self.editor.current_clip_path().map(Path::to_path_buf) {
+                self.open_clip_info_for_path(&path, ctx);
+            }
             return;
         }
 
@@ -1066,14 +1351,35 @@ impl CliprsApp {
         }
 
         let dir_changed = new_config.output_dir != old_config.output_dir;
+        let screenshots_changed =
+            new_config.effective_screenshots_dir() != old_config.effective_screenshots_dir();
+        let editor_changed = new_config.editor != old_config.editor;
+        let screenshot_hotkey_changed =
+            new_config.hotkeys.save_screenshot != old_config.hotkeys.save_screenshot;
         self.config = new_config;
         self.sync_shared_config();
+        if screenshots_changed {
+            self.editor
+                .set_screenshots_dir(self.config.effective_screenshots_dir());
+        }
+        if screenshot_hotkey_changed {
+            self.editor.set_save_screenshot_hotkey(
+                (!self.config.hotkeys.save_screenshot.trim().is_empty())
+                    .then(|| self.config.hotkeys.save_screenshot.clone()),
+            );
+        }
+        if editor_changed {
+            self.editor.apply_preferences(&self.config.editor);
+        }
         if restart {
             self.autodetector = spawn_autodetector_if_needed(&self.config);
             *self.shared_autodetect_rx.lock() =
                 self.autodetector.as_ref().map(|d| d.receiver().clone());
         }
         self.settings.reset_from(&self.config);
+        self.settings
+            .sync_screenshots_dir(self.config.screenshots_dir.clone());
+        self.settings.sync_editor_preferences(&self.config.editor);
         self.nestrip_status.connected = self
             .nestrip_credentials
             .is_connected(self.config.nestrip.auth_mode);
@@ -1399,6 +1705,7 @@ impl CliprsApp {
                         &self.config.output_dir,
                         ctx.clone(),
                     );
+                    self.settings.refresh_storage_usage();
                     force_tray_refresh = true;
                 }
                 BgUiEvent::ShowWindow => {
@@ -1407,6 +1714,22 @@ impl CliprsApp {
                 BgUiEvent::OpenLibrary => {
                     self.window_hidden = false;
                     self.set_active_tab(ActiveTab::Library);
+                }
+                BgUiEvent::OpenLatestClip(path_opt) => {
+                    self.window_hidden = false;
+                    self.handle_open_latest_clip_result(path_opt, ctx);
+                }
+                BgUiEvent::SaveScreenshot => {
+                    if self.active_tab == ActiveTab::Editor
+                        && self.editor.current_clip_path().is_some()
+                    {
+                        self.editor.trigger_save_screenshot(ctx);
+                    } else {
+                        self.show_toast(
+                            ToastKind::Info,
+                            "Open a clip in the Editor to capture a screenshot",
+                        );
+                    }
                 }
                 BgUiEvent::Quit => {
                     self.force_quit.store(true, Ordering::SeqCst);
@@ -1756,10 +2079,68 @@ impl CliprsApp {
             crate::platform::trim_process_working_set();
         }
 
+        if self.pending_startup_open_latest {
+            self.pending_startup_open_latest = false;
+            let _ = self.bg_cmd_tx.try_send(BgCommand::OpenLatestClip);
+        }
+
         // 4. Poll Library scanner/thumbnails & Editor decoder/exports.
         self.library.poll_background(ctx);
         let editor_events = self.editor.poll_background(ctx);
         self.handle_editor_events(editor_events, ctx);
+
+        // 4b. Complete async Clip Information technical metadata probe.
+        if let Some((probe_path, rx)) = self.clip_info_probe_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(details)) => {
+                    if let Some(ref mut info) = self.clip_info_modal {
+                        if info.file_path == probe_path {
+                            let audio_bitrates: Vec<Option<u64>> = details
+                                .audio_tracks
+                                .iter()
+                                .map(|t| t.avg_bitrate_bps)
+                                .collect();
+                            enrich_clip_info_with_details(
+                                info,
+                                &details.container,
+                                details.avg_bitrate_bps,
+                                &audio_bitrates,
+                            );
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        path = %probe_path.display(),
+                        error = %err,
+                        "optional clip technical detail probe unavailable"
+                    );
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.clip_info_probe_rx = Some((probe_path, rx));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            }
+        }
+
+        // 4c. Complete pending open-latest lookup once library finishes indexing the file.
+        if let Some(pending) = self.pending_open_latest.take() {
+            if !is_completed_clip_file(&pending.path) {
+                self.show_toast(
+                    ToastKind::Info,
+                    "The latest clip is no longer available (it may have been moved or deleted).",
+                );
+            } else if let Some(clip) = self.library.find_by_path(&pending.path).cloned() {
+                self.open_clip_in_editor(clip, ctx);
+            } else if pending.requested_at.elapsed() >= OPEN_LATEST_INDEX_TIMEOUT {
+                self.show_toast(
+                    ToastKind::Error,
+                    "Could not open the latest clip in the Editor (metadata indexing timed out).",
+                );
+            } else {
+                self.pending_open_latest = Some(pending);
+            }
+        }
 
         // 5. Refresh system tray tooltip roughly once per second (or on immediate state change).
         if force_tray_refresh || self.last_tray_refresh.elapsed() >= Duration::from_secs(1) {
@@ -1824,7 +2205,9 @@ impl CliprsApp {
             || self.active_oauth.is_some()
             || self.active_nestrip_verify.is_some()
             || self.active_upload.is_some()
-            || self.capture_retry_in_progress;
+            || self.capture_retry_in_progress
+            || self.clip_info_probe_rx.is_some()
+            || self.pending_open_latest.is_some();
 
         if self.hud_overlay.is_active() {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -1864,10 +2247,15 @@ impl CliprsApp {
             match ev {
                 EditorEvent::ToastInfo(msg) => self.show_toast(ToastKind::Info, msg),
                 EditorEvent::ToastSuccess(msg) => self.show_toast(ToastKind::Success, msg),
+                EditorEvent::ToastSuccessWithFolder {
+                    message,
+                    folder_target,
+                } => self.show_toast_with_folder(message, folder_target),
                 EditorEvent::ToastError(msg) => self.show_toast(ToastKind::Error, msg),
                 EditorEvent::ClipExported(_) => {
                     self.library
                         .request_scan(self.config.output_dir.clone(), ctx.clone());
+                    self.settings.refresh_storage_usage();
                 }
                 EditorEvent::UploadToNestrip(path) => {
                     self.start_nestrip_upload(path, ctx, false);
@@ -1875,14 +2263,22 @@ impl CliprsApp {
                 EditorEvent::RenameClip { old_path, new_stem } => {
                     self.rename_clip_safely(&old_path, &new_stem, ctx);
                 }
+                EditorEvent::ToggleFavorite(path) => {
+                    self.toggle_favorite_for_path(path);
+                }
+                EditorEvent::OpenClipInfo(path) => {
+                    self.open_clip_info_for_path(&path, ctx);
+                }
+                EditorEvent::SaveEditorPreferences(prefs) => {
+                    self.apply_editor_preferences(prefs, false);
+                }
                 EditorEvent::GoToLibrary => {
                     self.active_tab = ActiveTab::Library;
                 }
                 EditorEvent::OpenLatestClip => {
-                    if let Some(latest) = self.library.latest_clip().cloned() {
-                        self.editor.open_clip(latest, ctx);
-                        self.active_tab = ActiveTab::Editor;
-                    }
+                    let latest_path = find_latest_completed_clip(&self.config.output_dir)
+                        .or_else(|| self.library.latest_clip().map(|c| c.metadata.path.clone()));
+                    self.handle_open_latest_clip_result(latest_path, ctx);
                 }
             }
         }
@@ -1955,7 +2351,9 @@ impl CliprsApp {
             ToastKind::Error => (Icon::AlertCircle, DESTRUCTIVE, DESTRUCTIVE_BORDER),
         };
         let message = toast.message.clone();
+        let folder_action = toast.action.clone();
         let mut dismiss = false;
+        let mut open_folder_target: Option<PathBuf> = None;
 
         let bottom_offset =
             if self.hud_overlay.active_position() == Some(OverlayPosition::BottomRight) {
@@ -1987,6 +2385,14 @@ impl CliprsApp {
                                     .color(TEXT_PRIMARY),
                             );
 
+                            if let Some(ToastAction::OpenFolder(ref target)) = folder_action {
+                                if secondary_button(ui, Some(Icon::Folder), "Open folder").clicked()
+                                {
+                                    open_folder_target = Some(target.clone());
+                                    dismiss = true;
+                                }
+                            }
+
                             if icon_button(ui, Icon::Close, "Dismiss", false, false).clicked() {
                                 dismiss = true;
                             }
@@ -1996,6 +2402,11 @@ impl CliprsApp {
 
         if dismiss {
             self.toast = None;
+        }
+        if let Some(target) = open_folder_target {
+            if let Err(err) = open_folder_selecting(&target) {
+                self.show_toast(ToastKind::Error, format!("Failed to open folder: {err}"));
+            }
         }
     }
 
@@ -2198,8 +2609,10 @@ impl eframe::App for CliprsApp {
                         ) {
                             match action {
                                 LibraryAction::OpenInEditor(clip) => {
-                                    self.editor.open_clip(*clip, &ctx);
-                                    self.active_tab = ActiveTab::Editor;
+                                    self.open_clip_in_editor(*clip, &ctx);
+                                }
+                                LibraryAction::ShowClipInfo(clip) => {
+                                    self.open_clip_info_for_library_clip(&clip, &ctx);
                                 }
                                 LibraryAction::CopyToClipboard(path) => {
                                     match copy_file_to_clipboard(&path) {
@@ -2231,11 +2644,7 @@ impl eframe::App for CliprsApp {
                                     self.rename_clip_safely(&old_path, &new_stem, &ctx);
                                 }
                                 LibraryAction::ToggleFavorite(path) => {
-                                    let mut favorites = self.config.favorites.clone();
-                                    if !favorites.remove(&path) {
-                                        favorites.insert(path);
-                                    }
-                                    self.store_favorites(favorites);
+                                    self.toggle_favorite_for_path(path);
                                 }
                                 LibraryAction::DeleteClip(path) => {
                                     self.delete_clip(&path);
@@ -2301,6 +2710,27 @@ impl eframe::App for CliprsApp {
                                 }
                                 SettingsAction::ApplyGeneralPreferences(patch) => {
                                     self.apply_general_preferences(patch);
+                                }
+                                SettingsAction::ApplyEditorPreferences(prefs) => {
+                                    self.apply_editor_preferences(prefs, true);
+                                }
+                                SettingsAction::CacheCleared(scope) => {
+                                    if matches!(
+                                        scope,
+                                        CacheClearScope::Thumbnails | CacheClearScope::All
+                                    ) {
+                                        self.library.invalidate_thumbnails();
+                                    }
+                                }
+                                SettingsAction::RebuildLibraryMetadata => {
+                                    self.library.rebuild_metadata(
+                                        self.config.output_dir.clone(),
+                                        ctx.clone(),
+                                    );
+                                    self.show_toast(
+                                        ToastKind::Info,
+                                        "Rebuilding clip library metadata and thumbnails…",
+                                    );
                                 }
                                 SettingsAction::SaveNestripSecrets {
                                     client_secret,
@@ -2377,6 +2807,37 @@ impl eframe::App for CliprsApp {
                 }
             });
 
+        if let Some(ref info) = self.clip_info_modal {
+            if let Some(action) = components::clip_info_modal(&ctx, info) {
+                match action {
+                    components::ClipInfoAction::CopyInfo => {
+                        let text = components::format_clip_info_text(info, true);
+                        match copy_text_to_clipboard(&text) {
+                            Ok(()) => {
+                                self.show_toast(ToastKind::Success, "Clip information copied")
+                            }
+                            Err(err) => self.show_toast(
+                                ToastKind::Error,
+                                format!("Clipboard copy failed: {err}"),
+                            ),
+                        }
+                    }
+                    components::ClipInfoAction::OpenFolder => {
+                        let target = info.file_path.clone();
+                        if let Err(err) = open_folder_selecting(&target) {
+                            self.show_toast(
+                                ToastKind::Error,
+                                format!("Failed to open folder: {err}"),
+                            );
+                        }
+                    }
+                    components::ClipInfoAction::Close => {
+                        self.close_clip_info_modal();
+                    }
+                }
+            }
+        }
+
         self.render_toast_overlay(&ctx);
         let screen = ctx.content_rect();
         let top_chrome = header::HEIGHT + if banner_visible { 104.0 } else { 56.0 };
@@ -2416,6 +2877,54 @@ fn should_handoff_to_daemon(
     !is_actively_recording && !has_active_job && !uses_portal
 }
 
+/// Validate an open-latest candidate path and return a helpful notification message when no
+/// completed clip is available or the file disappeared.
+fn classify_open_latest_outcome(
+    path_opt: Option<&Path>,
+    save_hotkey: &str,
+) -> std::result::Result<PathBuf, String> {
+    let Some(path) = path_opt else {
+        return Err(format!(
+            "No saved clips found yet. Press {save_hotkey} to save your first clip."
+        ));
+    };
+    if !is_completed_clip_file(path) {
+        return Err(
+            "The latest clip is no longer available (it may have been moved or deleted)."
+                .to_string(),
+        );
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Returns `true` and consumes the event when `Ctrl+I` (Windows/Linux) or `Cmd+I` (macOS) was
+/// pressed cleanly so child views do not double-handle the shortcut on the same frame.
+fn consume_clip_info_shortcut(ctx: &Context) -> bool {
+    let mut matched = false;
+    ctx.input_mut(|i| {
+        i.events.retain(|ev| {
+            let is_match = !matched
+                && matches!(
+                    ev,
+                    Event::Key {
+                        key: Key::I,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.command && !modifiers.alt && !modifiers.shift
+                );
+            if is_match {
+                matched = true;
+                false
+            } else {
+                true
+            }
+        });
+    });
+    matched
+}
+
 fn format_hotkey_update_toast(old: &HotkeyConfig, new: &HotkeyConfig) -> String {
     let entries = [
         ("Save clip", old.save_clip.trim(), new.save_clip.trim()),
@@ -2443,6 +2952,16 @@ fn format_hotkey_update_toast(old: &HotkeyConfig, new: &HotkeyConfig) -> String 
             "Open library",
             old.open_library.trim(),
             new.open_library.trim(),
+        ),
+        (
+            "Open latest clip",
+            old.open_latest_clip.trim(),
+            new.open_latest_clip.trim(),
+        ),
+        (
+            "Save screenshot",
+            old.save_screenshot.trim(),
+            new.save_screenshot.trim(),
         ),
     ];
 
@@ -2795,6 +3314,7 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
     tracing::info!("cliprs-bg-dispatch background event thread started");
     let mut debouncer = HotkeyDebouncer::default();
     let mut pending_saves: Vec<PendingSave> = Vec::new();
+    let mut pending_open_latest = false;
     let mut last_recovery_attempt: Option<Instant> = None;
 
     let hotkey_rx = global_hotkey::GlobalHotKeyEvent::receiver();
@@ -2802,11 +3322,18 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
     while !ctx.stop_flag.load(Ordering::Acquire) {
         // 1. Poll active PendingSave exports first so finished MP4s chime & notify immediately.
         poll_bg_pending_saves(&ctx, &mut pending_saves);
+        maybe_complete_bg_open_latest(&ctx, !pending_saves.is_empty(), &mut pending_open_latest);
 
         // 2. Poll global hotkeys (with debouncing) completely independent of egui repaints.
         while let Some(action) = ctx.shared_hotkeys.poll_action(&mut debouncer) {
             tracing::info!(action = ?action, "global hotkey triggered");
-            handle_bg_hotkey_action(&ctx, action, &mut pending_saves, &mut last_recovery_attempt);
+            handle_bg_hotkey_action(
+                &ctx,
+                action,
+                &mut pending_saves,
+                &mut pending_open_latest,
+                &mut last_recovery_attempt,
+            );
         }
         if let Some(ref test_rx) = ctx.test_hotkey_rx {
             while let Ok(action) = test_rx.try_recv() {
@@ -2816,6 +3343,7 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
                         &ctx,
                         action,
                         &mut pending_saves,
+                        &mut pending_open_latest,
                         &mut last_recovery_attempt,
                     );
                 }
@@ -2825,13 +3353,30 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
         // 3. Poll system tray commands even when the GUI window is hidden or occluded.
         if let Some(ref tray_rx) = ctx.tray_rx {
             while let Ok(cmd) = tray_rx.try_recv() {
-                handle_bg_tray_command(&ctx, cmd, &mut pending_saves, &mut last_recovery_attempt);
+                handle_bg_tray_command(
+                    &ctx,
+                    cmd,
+                    &mut pending_saves,
+                    &mut pending_open_latest,
+                    &mut last_recovery_attempt,
+                );
             }
+        }
+
+        // 3b. Poll single-instance `--open-latest` signal from secondary launches.
+        if ctx.test_hotkey_rx.is_none() && crate::single_instance::poll_open_latest_signal() {
+            request_bg_open_latest(&ctx, !pending_saves.is_empty(), &mut pending_open_latest);
         }
 
         // 4. Poll queued GUI-originated commands.
         while let Ok(cmd) = ctx.cmd_rx.try_recv() {
-            handle_bg_command(&ctx, cmd, &mut pending_saves, &mut last_recovery_attempt);
+            handle_bg_command(
+                &ctx,
+                cmd,
+                &mut pending_saves,
+                &mut pending_open_latest,
+                &mut last_recovery_attempt,
+            );
         }
 
         // 5. Poll GameAutoDetector transitions so active game tags update while playing fullscreen.
@@ -2844,23 +3389,23 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
         // 6. Auto-recover if capture stopped unexpectedly while user did not pause.
         maybe_bg_recover_pipeline(&ctx, &mut last_recovery_attempt);
 
-        let wait = if pending_saves.is_empty() {
+        let wait = if pending_saves.is_empty() && !pending_open_latest {
             BG_IDLE_DISPATCH_INTERVAL
         } else {
             BG_DISPATCH_INTERVAL
         };
         crossbeam_channel::select! {
             recv(ctx.cmd_rx) -> msg => match msg {
-                Ok(cmd) if !ctx.stop_flag.load(Ordering::Acquire)=>handle_bg_command(&ctx,cmd,&mut pending_saves,&mut last_recovery_attempt),
+                Ok(cmd) if !ctx.stop_flag.load(Ordering::Acquire)=>handle_bg_command(&ctx,cmd,&mut pending_saves,&mut pending_open_latest,&mut last_recovery_attempt),
                 _=>break,
             },
             recv(hotkey_rx) -> msg => if let Ok(event)=msg {
                 if let Some(action)=ctx.shared_hotkeys.resolve_event(event.id(),event.state(),&mut debouncer,Instant::now()){
-                    handle_bg_hotkey_action(&ctx,action,&mut pending_saves,&mut last_recovery_attempt);
+                    handle_bg_hotkey_action(&ctx,action,&mut pending_saves,&mut pending_open_latest,&mut last_recovery_attempt);
                 }
             },
             recv(tray_rx) -> msg => match msg {
-                Ok(cmd)=> handle_bg_tray_command(&ctx,cmd,&mut pending_saves,&mut last_recovery_attempt),
+                Ok(cmd)=> handle_bg_tray_command(&ctx,cmd,&mut pending_saves,&mut pending_open_latest,&mut last_recovery_attempt),
                 Err(_)=>tray_rx=crossbeam_channel::never(),
             },
             default(wait)=>{}
@@ -2879,16 +3424,57 @@ fn run_bg_dispatch_loop(ctx: BgDispatchContext) {
     tracing::info!("cliprs-bg-dispatch background event thread stopped");
 }
 
+fn request_bg_open_latest(
+    ctx: &BgDispatchContext,
+    has_pending_save: bool,
+    pending_open_latest: &mut bool,
+) {
+    ctx.egui_ctx
+        .send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.egui_ctx
+        .send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
+    *pending_open_latest = true;
+    if !has_pending_save {
+        maybe_complete_bg_open_latest(ctx, has_pending_save, pending_open_latest);
+    } else {
+        let _ = ctx.ui_tx.try_send(BgUiEvent::Toast(
+            ToastKind::Info,
+            "Waiting for clip save to finish…".to_string(),
+        ));
+        ctx.egui_ctx.request_repaint();
+    }
+}
+
+fn maybe_complete_bg_open_latest(
+    ctx: &BgDispatchContext,
+    has_pending_save: bool,
+    pending_open_latest: &mut bool,
+) {
+    if !*pending_open_latest || has_pending_save {
+        return;
+    }
+    *pending_open_latest = false;
+    let output_dir = ctx.config.lock().output_dir.clone();
+    let latest = find_latest_completed_clip(&output_dir);
+    let _ = ctx.ui_tx.try_send(BgUiEvent::OpenLatestClip(latest));
+    ctx.egui_ctx.request_repaint();
+}
+
 fn handle_bg_command(
     ctx: &BgDispatchContext,
     cmd: BgCommand,
     pending_saves: &mut Vec<PendingSave>,
+    pending_open_latest: &mut bool,
     last_recovery_attempt: &mut Option<Instant>,
 ) {
     match cmd {
         BgCommand::SaveClip => dispatch_bg_save_clip(ctx, pending_saves, None),
         BgCommand::ToggleRecording => dispatch_bg_toggle_recording(ctx, last_recovery_attempt),
         BgCommand::RetryCapture => dispatch_bg_retry_capture(ctx, last_recovery_attempt),
+        BgCommand::OpenLatestClip => {
+            request_bg_open_latest(ctx, !pending_saves.is_empty(), pending_open_latest);
+        }
     }
 }
 
@@ -2896,6 +3482,7 @@ fn handle_bg_hotkey_action(
     ctx: &BgDispatchContext,
     action: HotkeyAction,
     pending_saves: &mut Vec<PendingSave>,
+    pending_open_latest: &mut bool,
     last_recovery_attempt: &mut Option<Instant>,
 ) {
     match action {
@@ -2916,6 +3503,13 @@ fn handle_bg_hotkey_action(
             let _ = ctx.ui_tx.try_send(BgUiEvent::OpenLibrary);
             ctx.egui_ctx.request_repaint();
         }
+        HotkeyAction::OpenLatestClip => {
+            request_bg_open_latest(ctx, !pending_saves.is_empty(), pending_open_latest);
+        }
+        HotkeyAction::SaveScreenshot => {
+            let _ = ctx.ui_tx.try_send(BgUiEvent::SaveScreenshot);
+            ctx.egui_ctx.request_repaint();
+        }
     }
 }
 
@@ -2923,11 +3517,16 @@ fn handle_bg_tray_command(
     ctx: &BgDispatchContext,
     cmd: TrayCommand,
     pending_saves: &mut Vec<PendingSave>,
+    pending_open_latest: &mut bool,
     last_recovery_attempt: &mut Option<Instant>,
 ) {
     match cmd {
         TrayCommand::SaveClip => dispatch_bg_save_clip(ctx, pending_saves, None),
         TrayCommand::ToggleRecording => dispatch_bg_toggle_recording(ctx, last_recovery_attempt),
+        TrayCommand::OpenLatestClip => {
+            tracing::info!("Open latest clip requested from system tray");
+            request_bg_open_latest(ctx, !pending_saves.is_empty(), pending_open_latest);
+        }
         TrayCommand::OpenApp => {
             tracing::info!("Open Cliprs requested from system tray");
             ctx.egui_ctx
@@ -4086,6 +4685,8 @@ mod tests {
             toggle_recording: "Alt+F9".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
             open_library: "Alt+F11".to_string(),
+            open_latest_clip: String::new(),
+            save_screenshot: String::new(),
         };
         let mut updated = old.clone();
         updated.save_clip = "Ctrl+Shift+S".to_string();
@@ -4099,6 +4700,20 @@ mod tests {
         assert_eq!(
             format_hotkey_update_toast(&updated, &cleared),
             "Hotkey cleared: Open library"
+        );
+
+        let mut open_latest = old.clone();
+        open_latest.open_latest_clip = "Ctrl+Shift+F8".to_string();
+        assert_eq!(
+            format_hotkey_update_toast(&old, &open_latest),
+            "Hotkey updated: Open latest clip -> Ctrl+Shift+F8"
+        );
+
+        let mut screenshot = old.clone();
+        screenshot.save_screenshot = "Ctrl+Shift+P".to_string();
+        assert_eq!(
+            format_hotkey_update_toast(&old, &screenshot),
+            "Hotkey updated: Save screenshot -> Ctrl+Shift+P"
         );
 
         let mut multi = old.clone();
@@ -4116,5 +4731,165 @@ mod tests {
         assert!(!should_handoff_to_daemon(true, false, false));
         assert!(!should_handoff_to_daemon(false, true, false));
         assert!(!should_handoff_to_daemon(false, false, true));
+    }
+
+    #[test]
+    fn editor_preferences_changes_never_require_pipeline_restart() {
+        let old_cfg = AppConfig::default();
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.editor.keyframe_snapping = !old_cfg.editor.keyframe_snapping;
+        new_cfg.editor.loop_selection = !old_cfg.editor.loop_selection;
+        new_cfg.editor.preview_volume_pct = 55.0;
+        new_cfg.editor.custom_target_mb = Some(16.0);
+        new_cfg.screenshots_dir = Some(PathBuf::from("custom_shots"));
+        assert!(!needs_pipeline_restart(&old_cfg, &new_cfg));
+    }
+
+    #[test]
+    fn clip_info_shortcut_detects_command_i_only() {
+        let make_input = |key: Key, modifiers: egui::Modifiers| egui::RawInput {
+            events: vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(
+            make_input(
+                Key::I,
+                egui::Modifiers {
+                    command: true,
+                    ..Default::default()
+                },
+            ),
+            |ui| {
+                assert!(consume_clip_info_shortcut(ui.ctx()));
+                // Second check in the same frame must be false because the event was consumed.
+                assert!(!consume_clip_info_shortcut(ui.ctx()));
+            },
+        );
+        out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(
+            make_input(
+                Key::I,
+                egui::Modifiers {
+                    command: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            |ui| {
+                assert!(!consume_clip_info_shortcut(ui.ctx()));
+            },
+        );
+        out.textures_delta.clear();
+
+        let mut out = ctx.run_ui(make_input(Key::I, egui::Modifiers::default()), |ui| {
+            assert!(!consume_clip_info_shortcut(ui.ctx()));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn open_latest_outcome_handles_empty_missing_and_part_files() {
+        let none_msg = classify_open_latest_outcome(None, "F8").unwrap_err();
+        assert!(none_msg.contains("No saved clips"));
+        assert!(none_msg.contains("F8"));
+
+        let dir = tempdir().expect("tempdir");
+        let missing = dir.path().join("deleted.mp4");
+        let missing_msg = classify_open_latest_outcome(Some(&missing), "F8").unwrap_err();
+        assert!(missing_msg.contains("no longer available"));
+
+        let part = dir.path().join("recording.mp4.part");
+        std::fs::write(&part, b"partial").expect("write part");
+        let part_msg = classify_open_latest_outcome(Some(&part), "F8").unwrap_err();
+        assert!(part_msg.contains("no longer available"));
+
+        let good = dir.path().join("clip.webm");
+        std::fs::write(&good, b"webm").expect("write webm");
+        assert_eq!(classify_open_latest_outcome(Some(&good), "F8"), Ok(good));
+    }
+
+    #[test]
+    fn open_latest_clip_waits_for_pending_save_and_ignores_part_files() {
+        let dir = tempdir().expect("tempdir");
+        let clips_dir = dir.path().join("clips");
+        std::fs::create_dir_all(&clips_dir).expect("create clips dir");
+        // Write a decoy incomplete .part file that must never be selected.
+        let part_file = clips_dir.join("in_progress.mp4.part");
+        std::fs::write(&part_file, b"partial").expect("write part");
+        let completed_file = clips_dir.join("finished.mp4");
+
+        let cfg = AppConfig {
+            output_dir: clips_dir.clone(),
+            ..AppConfig::default()
+        };
+
+        let (ui_tx, ui_rx) = bounded::<BgUiEvent>(16);
+        let (_cmd_tx, cmd_rx) = bounded::<BgCommand>(4);
+        let bg_ctx = BgDispatchContext {
+            pipeline: Arc::new(Mutex::new(None)),
+            config: Arc::new(Mutex::new(cfg)),
+            shared_hotkeys: SharedHotkeyMap::default(),
+            tray_rx: None,
+            autodetect_rx: Arc::new(Mutex::new(None)),
+            nestrip: Arc::new(Mutex::new(SharedNestripState {
+                creds_path: dir.path().join("creds.json"),
+                credentials: NestripCredentials::default(),
+                session_gen: 0,
+                upload_in_progress: false,
+            })),
+            user_paused: Arc::new(AtomicBool::new(false)),
+            force_quit: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            cmd_rx,
+            test_hotkey_rx: None,
+            ui_tx,
+            egui_ctx: Context::default(),
+        };
+
+        // Simulate an in-flight PendingSave.
+        let mut pending_open_latest = false;
+
+        // Request OpenLatestClip while save is still pending.
+        request_bg_open_latest(&bg_ctx, true, &mut pending_open_latest);
+        assert!(pending_open_latest);
+        match ui_rx.try_recv() {
+            Ok(BgUiEvent::Toast(ToastKind::Info, msg)) => {
+                assert!(msg.contains("Waiting"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected waiting toast while save pending, got {other:?}"),
+        }
+        // Still waiting: must NOT emit OpenLatestClip yet.
+        maybe_complete_bg_open_latest(&bg_ctx, true, &mut pending_open_latest);
+        assert!(pending_open_latest);
+        assert!(ui_rx.try_recv().is_err());
+
+        // Now complete the save with a finished .mp4 file.
+        std::fs::write(&completed_file, b"mp4-bytes").expect("write completed mp4");
+        maybe_complete_bg_open_latest(&bg_ctx, false, &mut pending_open_latest);
+        assert!(!pending_open_latest);
+        match ui_rx.try_recv() {
+            Ok(BgUiEvent::OpenLatestClip(Some(path))) => {
+                assert_eq!(path, completed_file);
+                assert!(is_completed_clip_file(&path));
+            }
+            other => panic!("expected OpenLatestClip(finished.mp4), got {other:?}"),
+        }
+
+        // With only a .part file left, OpenLatestClip must report None (missing/no completed clips).
+        std::fs::remove_file(&completed_file).expect("remove completed");
+        request_bg_open_latest(&bg_ctx, false, &mut pending_open_latest);
+        match ui_rx.try_recv() {
+            Ok(BgUiEvent::OpenLatestClip(None)) => {}
+            other => panic!("expected OpenLatestClip(None) when only .part exists, got {other:?}"),
+        }
     }
 }

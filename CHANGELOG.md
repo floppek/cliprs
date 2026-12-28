@@ -2,6 +2,23 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.8] - 2026-12-28
+
+### New
+- **Screenshots from clips** — save the current frame as a PNG at full video resolution or copy it to the clipboard using the camera button (or a custom hotkey). Screenshots save to `<clips>/Screenshots` by default with an **Open folder** button.
+- **Editor Undo & Redo** — undo and redo trim changes, track volumes, mutes, and export options (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` on Windows, `Cmd+Z` / `Cmd+Shift+Z` on macOS). Slider drags group into one step.
+- **Open latest clip** — jump straight to your newest clip in the Editor from the tray menu or an optional global shortcut (suggested: `Ctrl+Shift+F8`). Waits for any in-progress save to finish first.
+- **Clip information panel** — view real resolution, FPS, codec, bitrate, duration, and audio track details from the Library menu or Editor (`Ctrl+I` / `Cmd+I`). **Copy information** hides private paths and usernames by default.
+- **Cache management** — Settings → Storage now shows clip and cache sizes, with buttons to clear thumbnails/metadata, remove unused cache entries, or rebuild library info safely.
+- **Remembered editor preferences** — keeps your compression preset, export mode, keyframe snapping, loop toggle, and preview volume across restarts (with a Reset button in Settings → General).
+
+### Fixed
+- **Smoother, accurately synced editor playback** — fixed frozen previews, stale frames during rapid seeking, loop flashes, missing final frames, and heavy lag during high-motion 1080p/1440p playback.
+- **Steadier 60 fps recording on high-refresh monitors** — fixed 57–59 fps capture pacing caused by Windows capture frame-rate throttling and startup delay, and reduced unnecessary fallbacks to backup capture mode.
+
+### Improved
+- **Better favorites** — star toggle directly on thumbnails (shows on hover, always visible when favorited), favorites count in the filter button, star button + `F` shortcut in the Editor, and a clearer warning when deleting a favorite clip.
+
 ## [0.3.7] - 2026-12-27
 
 ### New

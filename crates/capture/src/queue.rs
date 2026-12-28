@@ -181,6 +181,20 @@ mod tests {
             (29..=31).contains(&emitted_30),
             "expected ~30 fps from 144 Hz source, got {emitted_30}"
         );
+
+        // 170 Hz input capped to 60 fps -> 60 emitted frames over 1 second (never quantized to 57 fps).
+        let mut lim60_170 = FrameRateLimiter::new(60);
+        let mut emitted_170 = 0u32;
+        for i in 0..170 {
+            let now_us = (i * 1_000_000) / 170;
+            if lim60_170.should_emit(now_us) {
+                emitted_170 += 1;
+            }
+        }
+        assert!(
+            (59..=61).contains(&emitted_170),
+            "expected ~60 fps from 170 Hz source, got {emitted_170}"
+        );
     }
 
     #[test]

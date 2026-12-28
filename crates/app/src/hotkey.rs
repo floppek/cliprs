@@ -20,6 +20,9 @@ pub const DEFAULT_SAVE_CLIP_HOTKEY: &str = "F8";
 /// Default debounce window preventing accidental duplicate triggers on key bounce/hold.
 pub const DEFAULT_HOTKEY_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Suggested optional hotkey shown in Settings for instantly opening the latest completed clip.
+pub const SUGGESTED_OPEN_LATEST_HOTKEY: &str = "Ctrl+Shift+F8";
+
 /// Logical application actions bound to system-wide hotkeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
@@ -29,16 +32,20 @@ pub enum HotkeyAction {
     ToggleRecording,
     ToggleMicMute,
     OpenLibrary,
+    OpenLatestClip,
+    SaveScreenshot,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::SaveClip,
         Self::QuickSaveA,
         Self::QuickSaveB,
         Self::ToggleRecording,
         Self::ToggleMicMute,
         Self::OpenLibrary,
+        Self::OpenLatestClip,
+        Self::SaveScreenshot,
     ];
 
     pub fn spec(self, keys: &HotkeyConfig) -> &str {
@@ -47,6 +54,8 @@ impl HotkeyAction {
             Self::ToggleRecording => &keys.toggle_recording,
             Self::ToggleMicMute => &keys.toggle_mic_mute,
             Self::OpenLibrary => &keys.open_library,
+            Self::OpenLatestClip => &keys.open_latest_clip,
+            Self::SaveScreenshot => &keys.save_screenshot,
             Self::QuickSaveA => &keys.quick_save[0],
             Self::QuickSaveB => &keys.quick_save[1],
         }
@@ -61,6 +70,8 @@ impl HotkeyAction {
             Self::ToggleRecording => "Toggle Recording",
             Self::ToggleMicMute => "Toggle Mic Mute",
             Self::OpenLibrary => "Open Library",
+            Self::OpenLatestClip => "Open Latest Clip",
+            Self::SaveScreenshot => "Save Screenshot",
         }
     }
 }
@@ -585,7 +596,7 @@ impl HotkeyBackend {
     }
 }
 
-type ParsedHotkeySlots = [(HotkeyAction, Option<(String, HotKey)>); 6];
+type ParsedHotkeySlots = [(HotkeyAction, Option<(String, HotKey)>); 8];
 
 /// System-wide hotkey manager supporting live rebinding, temporary suspension while recording a
 /// new shortcut, and per-action debouncing.
@@ -846,6 +857,8 @@ impl HotkeyManager {
             (HotkeyAction::OpenLibrary, config.open_library.trim()),
             (HotkeyAction::QuickSaveA, config.quick_save[0].trim()),
             (HotkeyAction::QuickSaveB, config.quick_save[1].trim()),
+            (HotkeyAction::OpenLatestClip, config.open_latest_clip.trim()),
+            (HotkeyAction::SaveScreenshot, config.save_screenshot.trim()),
         ];
 
         let mut seen_ids = HashSet::new();
@@ -872,6 +885,8 @@ impl HotkeyManager {
             parsed_vec[3].clone(),
             parsed_vec[4].clone(),
             parsed_vec[5].clone(),
+            parsed_vec[6].clone(),
+            parsed_vec[7].clone(),
         ])
     }
 
@@ -941,9 +956,11 @@ impl HotkeyManager {
             previous.open_library.trim(),
             previous.quick_save[0].trim(),
             previous.quick_save[1].trim(),
+            previous.open_latest_clip.trim(),
+            previous.save_screenshot.trim(),
         ];
 
-        let mut changed_actions = [false; 6];
+        let mut changed_actions = [false; 8];
         for (idx, (action, target)) in desired.iter().enumerate() {
             let next_spec = target.as_ref().map_or("", |(s, _)| s.as_str());
             let spec_changed = !prev_specs[idx].eq_ignore_ascii_case(next_spec);
@@ -1326,6 +1343,8 @@ mod tests {
             toggle_recording: "Alt+F9".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
             open_library: "Alt+F11".to_string(),
+            open_latest_clip: String::new(),
+            save_screenshot: String::new(),
         };
         mgr.apply_config(&cfg).expect("apply initial hotkeys");
 
@@ -1404,6 +1423,8 @@ mod tests {
             toggle_recording: "Ctrl+Shift+S".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
             open_library: "Alt+F11".to_string(),
+            open_latest_clip: String::new(),
+            save_screenshot: String::new(),
         };
         mgr.apply_config(&initial).expect("apply initial");
 
@@ -1414,6 +1435,8 @@ mod tests {
             toggle_recording: "Alt+F10".to_string(),
             toggle_mic_mute: "Alt+M".to_string(),
             open_library: String::new(), // cleared optional binding
+            open_latest_clip: String::new(),
+            save_screenshot: String::new(),
         };
         mgr.apply_live_hotkeys(&initial, &swapped)
             .expect("swapping bindings across actions must succeed");
@@ -1462,5 +1485,55 @@ mod tests {
             assert!(mock.registered.contains(&mic_hk.id()));
             assert!(!mock.registered.contains(&blocked.id()));
         }
+    }
+
+    #[test]
+    fn open_latest_and_screenshot_slots_rebind_and_detect_conflicts() {
+        let mut mgr = HotkeyManager::new_mock(Duration::from_millis(250));
+        let cfg = HotkeyConfig {
+            open_latest_clip: SUGGESTED_OPEN_LATEST_HOTKEY.to_string(),
+            save_screenshot: "Ctrl+Shift+P".to_string(),
+            ..Default::default()
+        };
+        mgr.apply_config(&cfg).expect("apply new optional slots");
+
+        let shared = mgr.shared_map();
+        let latest_hk = parse_hotkey(SUGGESTED_OPEN_LATEST_HOTKEY).unwrap();
+        let shot_hk = parse_hotkey("Ctrl+Shift+P").unwrap();
+        assert_eq!(
+            shared.lookup(latest_hk.id()),
+            Some(HotkeyAction::OpenLatestClip)
+        );
+        assert_eq!(
+            shared.lookup(shot_hk.id()),
+            Some(HotkeyAction::SaveScreenshot)
+        );
+
+        // Duplicate open_latest_clip vs save_clip must be rejected cleanly.
+        let mut dup_latest = cfg.clone();
+        dup_latest.open_latest_clip = cfg.save_clip.clone();
+        assert!(mgr.apply_live_hotkeys(&cfg, &dup_latest).is_err());
+
+        // Duplicate save_screenshot vs open_latest_clip must be rejected cleanly.
+        let mut dup_shot = cfg.clone();
+        dup_shot.save_screenshot = "ctrl+shift+f8".to_string();
+        assert!(mgr.apply_live_hotkeys(&cfg, &dup_shot).is_err());
+
+        // Previous bindings stay intact after conflict errors.
+        assert_eq!(
+            shared.lookup(latest_hk.id()),
+            Some(HotkeyAction::OpenLatestClip)
+        );
+        assert_eq!(
+            shared.lookup(shot_hk.id()),
+            Some(HotkeyAction::SaveScreenshot)
+        );
+
+        // Clearing both optional bindings unregisters them cleanly.
+        let cleared = HotkeyConfig::default();
+        mgr.apply_live_hotkeys(&cfg, &cleared)
+            .expect("clear optional slots");
+        assert_eq!(shared.lookup(latest_hk.id()), None);
+        assert_eq!(shared.lookup(shot_hk.id()), None);
     }
 }

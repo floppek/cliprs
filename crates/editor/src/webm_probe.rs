@@ -9,7 +9,9 @@ use std::path::Path;
 
 use cliprs_common::{AudioCodec, AudioTrackInfo, AudioTrackKind, ClipError, Result, VideoCodec};
 
-use crate::demux::ClipProbe;
+use crate::demux::{
+    compute_avg_bitrate_bps, AudioTrackTechnicalInfo, ClipProbe, ClipTechnicalInfo,
+};
 
 const ID_EBML: u32 = 0x1A45_DFA3;
 const ID_SEGMENT: u32 = 0x1853_8067;
@@ -49,15 +51,37 @@ pub(crate) fn is_webm_path(path: &Path) -> bool {
 
 /// Probe a `.webm` clip on disk without spawning FFmpeg or loading media payloads into RAM.
 pub fn probe_webm(path: &Path) -> Result<ClipProbe> {
+    let mut file = File::open(path)
+        .map_err(|e| ClipError::Editor(format!("failed to open WebM '{}': {e}", path.display())))?;
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(parse_webm_reader_internal(&mut file, file_size)?.into_probe)
+}
+
+/// Probe detailed technical metadata for a `.webm` clip (including per-track bitrates when
+/// determinable from `SimpleBlock` payload sizes) without spawning FFmpeg.
+pub fn probe_webm_details(path: &Path) -> Result<ClipTechnicalInfo> {
     // Use unbuffered `File` so seeking past `Cluster` payloads reads 0 payload bytes instead of
     // discarding/refilling a 64 KiB `BufReader` buffer on every `SimpleBlock`.
     let mut file = File::open(path)
         .map_err(|e| ClipError::Editor(format!("failed to open WebM '{}': {e}", path.display())))?;
     let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    parse_webm_reader(&mut file, file_size)
+    Ok(parse_webm_reader_internal(&mut file, file_size)?.details)
 }
 
+struct ParsedWebm {
+    into_probe: ClipProbe,
+    details: ClipTechnicalInfo,
+}
+
+#[cfg(test)]
 fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<ClipProbe> {
+    Ok(parse_webm_reader_internal(reader, file_size)?.into_probe)
+}
+
+fn parse_webm_reader_internal<R: Read + Seek>(
+    reader: &mut R,
+    file_size: u64,
+) -> Result<ParsedWebm> {
     // 1. Verify leading EBML header.
     let (ebml_id, ebml_size) = read_element_header(reader)?
         .ok_or_else(|| ClipError::Editor("empty WebM file".to_string()))?;
@@ -88,8 +112,12 @@ fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<C
     let mut height: u32 = 0;
     let mut video_codec = VideoCodec::Av1;
     let mut audio_tracks: Vec<AudioTrackInfo> = Vec::new();
+    let mut audio_track_nums: Vec<u64> = Vec::new();
+    let mut audio_track_bytes: Vec<u64> = Vec::new();
+    let mut audio_track_samples: Vec<usize> = Vec::new();
     let mut cue_times: Vec<u64> = Vec::new();
     let mut video_sample_count: usize = 0;
+    let mut video_payload_bytes: u64 = 0;
     let mut last_cluster_end_ms: u64 = 0;
 
     while reader.stream_position()? < seg_end {
@@ -122,7 +150,10 @@ fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<C
                         &mut height,
                         &mut video_codec,
                         &mut audio_tracks,
+                        &mut audio_track_nums,
                     );
+                    audio_track_bytes.resize(audio_tracks.len(), 0);
+                    audio_track_samples.resize(audio_tracks.len(), 0);
                 }
             }
             ID_CUES => {
@@ -158,8 +189,18 @@ fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<C
                             reader.read_exact(&mut hdr[..read_len])?;
                             if let Some((track_num, consumed)) = parse_vint(&hdr[..read_len], true)
                             {
+                                let payload_bytes = csize.saturating_sub((consumed + 3) as u64);
                                 if track_num == video_track_num {
                                     video_sample_count = video_sample_count.saturating_add(1);
+                                    video_payload_bytes =
+                                        video_payload_bytes.saturating_add(payload_bytes);
+                                } else if let Some(aidx) =
+                                    audio_track_nums.iter().position(|&tn| tn == track_num)
+                                {
+                                    audio_track_samples[aidx] =
+                                        audio_track_samples[aidx].saturating_add(1);
+                                    audio_track_bytes[aidx] =
+                                        audio_track_bytes[aidx].saturating_add(payload_bytes);
                                 }
                                 if consumed + 2 <= read_len {
                                     let rel = i16::from_be_bytes([hdr[consumed], hdr[consumed + 1]])
@@ -208,7 +249,22 @@ fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<C
         .map(|t| (t as f64) * scale_secs)
         .collect();
 
-    Ok(ClipProbe {
+    let audio_details: Vec<AudioTrackTechnicalInfo> = audio_tracks
+        .iter()
+        .enumerate()
+        .map(|(idx, info)| {
+            let bytes = audio_track_bytes.get(idx).copied().unwrap_or(0);
+            let samples = audio_track_samples.get(idx).copied().unwrap_or(0);
+            AudioTrackTechnicalInfo {
+                info: info.clone(),
+                avg_bitrate_bps: compute_avg_bitrate_bps(bytes, duration_secs),
+                duration_secs,
+                sample_count: samples,
+            }
+        })
+        .collect();
+
+    let into_probe = ClipProbe {
         duration_secs,
         width,
         height,
@@ -219,6 +275,26 @@ fn parse_webm_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -> Result<C
         size_bytes: file_size,
         fast_start: false,
         video_sample_count,
+    };
+    let details = ClipTechnicalInfo {
+        container: "WebM".to_string(),
+        major_brand: None,
+        video_codec,
+        duration_secs,
+        fps,
+        width,
+        height,
+        size_bytes: file_size,
+        avg_bitrate_bps: compute_avg_bitrate_bps(file_size, duration_secs),
+        video_bitrate_bps: compute_avg_bitrate_bps(video_payload_bytes, duration_secs),
+        fast_start: false,
+        video_sample_count,
+        audio_tracks: audio_details,
+    };
+
+    Ok(ParsedWebm {
+        into_probe,
+        details,
     })
 }
 
@@ -248,6 +324,7 @@ fn parse_tracks(
     height: &mut u32,
     video_codec: &mut VideoCodec,
     audio_tracks: &mut Vec<AudioTrackInfo>,
+    audio_track_nums: &mut Vec<u64>,
 ) {
     let mut pos = 0;
     let mut next_audio_id: u8 = 1;
@@ -337,6 +414,11 @@ fn parse_tracks(
                 sample_rate: a_rate,
                 channels: a_ch,
                 label,
+            });
+            audio_track_nums.push(if track_num > 0 {
+                track_num
+            } else {
+                u64::from(next_audio_id) + 1
             });
             next_audio_id = next_audio_id.saturating_add(1);
         }

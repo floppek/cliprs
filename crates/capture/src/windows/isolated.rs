@@ -236,11 +236,11 @@ impl Worker {
                 Ok(Some(line))
             }
             Err(RecvTimeoutError::Timeout)
-                if self.last_reply.elapsed() < Duration::from_secs(3) =>
+                if self.last_reply.elapsed() < Duration::from_secs(6) =>
             {
                 Ok(None)
             }
-            Err(RecvTimeoutError::Timeout) => Err(WorkerError::Permanent(ClipError::Capture(
+            Err(RecvTimeoutError::Timeout) => Err(WorkerError::Session(ClipError::Capture(
                 "WGC worker unresponsive".into(),
             ))),
             Err(RecvTimeoutError::Disconnected) => {

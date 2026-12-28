@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "ab_glyph",
  "bytes",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs-audio"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "cc",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs-buffer"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "chrono",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs-capture"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "cc",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs-common"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "chrono",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs-editor"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "chrono",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "cliprs-encoder"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "bytes",
  "cliprs-common",

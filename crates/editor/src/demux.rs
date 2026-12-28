@@ -241,6 +241,78 @@ impl ClipProbe {
     }
 }
 
+/// Detailed technical metadata for a single audio track (used by the Clip Information panel).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTrackTechnicalInfo {
+    pub info: AudioTrackInfo,
+    /// Average audio stream bitrate in bits per second when determinable from the container.
+    pub avg_bitrate_bps: Option<u64>,
+    pub duration_secs: f64,
+    pub sample_count: usize,
+}
+
+/// Complete technical clip metadata returned by [`probe_clip_details`] for the Clip Information panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipTechnicalInfo {
+    /// Human-readable container name (e.g. `"MP4"` or `"WebM"`).
+    pub container: String,
+    /// Optional ISO BMFF `ftyp` major brand (e.g. `"isom"`), `None` for WebM.
+    pub major_brand: Option<String>,
+    pub video_codec: VideoCodec,
+    pub duration_secs: f64,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    /// Overall average container bitrate in bits per second (`size_bytes * 8 / duration_secs`).
+    pub avg_bitrate_bps: Option<u64>,
+    /// Average video elementary stream bitrate in bits per second when sample sizes are available.
+    pub video_bitrate_bps: Option<u64>,
+    pub fast_start: bool,
+    pub video_sample_count: usize,
+    pub audio_tracks: Vec<AudioTrackTechnicalInfo>,
+}
+
+/// Compute average bitrate in bits per second from byte count and duration.
+pub(crate) fn compute_avg_bitrate_bps(bytes: u64, duration_secs: f64) -> Option<u64> {
+    if bytes == 0 || !duration_secs.is_finite() || duration_secs <= 0.001 {
+        return None;
+    }
+    let bps = (bytes as f64 * 8.0) / duration_secs;
+    if bps.is_finite() && bps >= 1.0 {
+        Some(bps.round() as u64)
+    } else {
+        None
+    }
+}
+
+/// Return the video track's positive `elst` `media_time` offset in 100-ns (HNS) units, if any.
+///
+/// Windows Media Foundation's MPEG-4 Source Reader reports raw composition PTS values without
+/// subtracting a leading `elst` `media_time` skip (common on B-frame H.264/HEVC clips where
+/// `media_time` equals the initial reorder delay, e.g. `+66.7 ms` for 2 B-frames at 30 fps).
+/// Accounting for this offset aligns MF timestamps and `SetCurrentPosition` seeks with
+/// `demux.rs`, audio tracks, and `ffprobe`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn video_elst_media_start_hns(path: &Path) -> i64 {
+    if crate::webm_probe::is_webm_path(path) {
+        return 0;
+    }
+    let Ok(mp4) = parse_mp4(path) else {
+        return 0;
+    };
+    let (_, media_start_us) = compute_edit_list_shift_us(
+        &mp4.video.edit_list,
+        mp4.movie_timescale,
+        mp4.video.timescale,
+    );
+    if media_start_us > 0 {
+        media_start_us.saturating_mul(10)
+    } else {
+        0
+    }
+}
+
 /// Probe an `.mp4` or `.webm` clip on disk using the pure-Rust demuxer (zero FFmpeg).
 pub fn probe_clip(path: &Path) -> Result<ClipProbe> {
     if crate::webm_probe::is_webm_path(path) {
@@ -248,6 +320,65 @@ pub fn probe_clip(path: &Path) -> Result<ClipProbe> {
     }
     let demuxed = parse_mp4(path)?;
     Ok(demuxed.to_probe())
+}
+
+/// Probe detailed technical metadata (container, codec, bitrates, audio tracks) for an `.mp4`
+/// or `.webm` clip without invoking FFmpeg.
+pub fn probe_clip_details(path: &Path) -> Result<ClipTechnicalInfo> {
+    if crate::webm_probe::is_webm_path(path) {
+        return crate::webm_probe::probe_webm_details(path);
+    }
+    let demuxed = parse_mp4(path)?;
+    let video_bytes: u64 = demuxed
+        .video
+        .samples
+        .iter()
+        .map(|s| u64::from(s.size))
+        .sum();
+    let audio_tracks = demuxed
+        .audio_tracks
+        .iter()
+        .map(|t| {
+            let track_bytes: u64 = t.samples.iter().map(|s| u64::from(s.size)).sum();
+            let dur = if t.duration_secs > 0.0 {
+                t.duration_secs
+            } else {
+                demuxed.duration_secs
+            };
+            AudioTrackTechnicalInfo {
+                info: t.to_track_info(),
+                avg_bitrate_bps: compute_avg_bitrate_bps(track_bytes, dur),
+                duration_secs: dur,
+                sample_count: t.samples.len(),
+            }
+        })
+        .collect();
+    let major_brand = {
+        let s = String::from_utf8_lossy(&demuxed.major_brand)
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    };
+
+    Ok(ClipTechnicalInfo {
+        container: "MP4".to_string(),
+        major_brand,
+        video_codec: demuxed.video.codec,
+        duration_secs: demuxed.duration_secs,
+        fps: demuxed.video.fps,
+        width: demuxed.video.width,
+        height: demuxed.video.height,
+        size_bytes: demuxed.file_size,
+        avg_bitrate_bps: compute_avg_bitrate_bps(demuxed.file_size, demuxed.duration_secs),
+        video_bitrate_bps: compute_avg_bitrate_bps(video_bytes, demuxed.video.duration_secs),
+        fast_start: demuxed.fast_start,
+        video_sample_count: demuxed.video.samples.len(),
+        audio_tracks,
+    })
 }
 
 /// Parse an `.mp4` file on disk into a complete [`DemuxedMp4`] sample index.

@@ -18,6 +18,10 @@ use cliprs_common::Result;
 /// Per-session Windows named mutex identifying the active `cliprs` desktop instance.
 pub const WINDOWS_MUTEX_NAME: &str = "Local\\cliprs-single-instance-v1";
 
+/// Per-session Windows named auto-reset event used to forward `--open-latest` triggers to an
+/// already-running `cliprs` instance without spawning a duplicate process.
+pub const WINDOWS_OPEN_LATEST_EVENT_NAME: &str = "Local\\cliprs-open-latest-v1";
+
 /// Window title used by the main `eframe` / `egui` desktop viewport.
 pub const MAIN_WINDOW_TITLE: &str = "cliprs";
 
@@ -96,6 +100,66 @@ pub fn acquire_single_instance_with_wait(
     }
 }
 
+/// Restore and bring the existing `cliprs` desktop window to the foreground (Windows).
+///
+/// Returns `true` when an existing `"cliprs"` window was found and signaled.
+pub fn focus_existing_window() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::focus_existing_window()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Signal an already-running primary `cliprs` instance (GUI or tray daemon) to open the latest
+/// completed clip and focus its window.
+pub fn signal_open_latest_to_running_instance() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::signal_named_event(WINDOWS_OPEN_LATEST_EVENT_NAME)
+    }
+    #[cfg(unix)]
+    {
+        let path = default_open_latest_signal_path();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(&path, format!("{}\n", std::process::id()))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        Ok(())
+    }
+}
+
+/// Non-blockingly check whether another process signaled this instance to open the latest clip.
+///
+/// Clears the signal atomically when returning `true`.
+pub fn poll_open_latest_signal() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::poll_named_event(WINDOWS_OPEN_LATEST_EVENT_NAME)
+    }
+    #[cfg(unix)]
+    {
+        let path = default_open_latest_signal_path();
+        if path.exists() {
+            return fs::remove_file(&path).is_ok();
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        false
+    }
+}
+
 /// Default lock file path on Unix / macOS (`<cache_dir>/cliprs/cliprs.lock`).
 #[cfg(unix)]
 pub fn default_lock_file_path() -> PathBuf {
@@ -103,6 +167,20 @@ pub fn default_lock_file_path() -> PathBuf {
         return base_dirs.cache_dir().join("cliprs").join("cliprs.lock");
     }
     std::env::temp_dir().join("cliprs").join("cliprs.lock")
+}
+
+/// Default cross-process open-latest signal file path on Unix / macOS.
+#[cfg(unix)]
+pub fn default_open_latest_signal_path() -> PathBuf {
+    if let Some(base_dirs) = directories::BaseDirs::new() {
+        return base_dirs
+            .cache_dir()
+            .join("cliprs")
+            .join("open_latest.signal");
+    }
+    std::env::temp_dir()
+        .join("cliprs")
+        .join("open_latest.signal")
 }
 
 /// Acquire an exclusive non-blocking file lock at `lock_path` on Unix / macOS.
@@ -143,10 +221,16 @@ pub fn acquire_at_path(lock_path: &Path) -> Result<SingleInstanceResult> {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
+    use std::sync::OnceLock;
 
     use cliprs_common::{ClipError, Result};
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use parking_lot::Mutex;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
@@ -211,7 +295,7 @@ mod windows_impl {
         }))
     }
 
-    fn focus_existing_window() {
+    pub(super) fn focus_existing_window() -> bool {
         // SAFETY: Passing `None` for the class name and a static NUL-terminated window title
         // searches top-level windows for the existing `cliprs` window.
         if let Ok(hwnd) = unsafe { FindWindowW(None, w!("cliprs")) } {
@@ -227,8 +311,58 @@ mod windows_impl {
                     }
                     let _ = SetForegroundWindow(hwnd);
                 }
+                return true;
             }
         }
+        false
+    }
+
+    pub(super) fn create_named_event(event_name: &str) -> Result<isize> {
+        let wide: Vec<u16> = event_name
+            .encode_utf16()
+            .filter(|&u| u != 0)
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Auto-reset event (`bManualReset = false`), initially non-signaled.
+        let handle = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }
+            .map_err(|err| ClipError::Config(format!("CreateEventW failed: {err}")))?;
+        Ok(handle.0 as isize)
+    }
+
+    pub(super) fn signal_named_event(event_name: &str) -> Result<()> {
+        let wide: Vec<u16> = event_name
+            .encode_utf16()
+            .filter(|&u| u != 0)
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Open an existing per-session event with modify-state rights to signal it.
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }
+            .map_err(|err| ClipError::Config(format!("OpenEventW failed: {err}")))?;
+        let res = unsafe { SetEvent(handle) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        res.map_err(|err| ClipError::Config(format!("SetEvent failed: {err}")))
+    }
+
+    pub(super) fn poll_event_handle(raw_handle: isize) -> bool {
+        if raw_handle == 0 {
+            return false;
+        }
+        // SAFETY: Valid auto-reset event handle polled with zero timeout.
+        unsafe { WaitForSingleObject(HANDLE(raw_handle as *mut c_void), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn poll_named_event(event_name: &str) -> bool {
+        static HANDLE_CELL: OnceLock<Mutex<isize>> = OnceLock::new();
+        let mutex = HANDLE_CELL.get_or_init(|| Mutex::new(0));
+        let mut guard = mutex.lock();
+        if *guard == 0 {
+            if let Ok(h) = create_named_event(event_name) {
+                *guard = h;
+            }
+        }
+        poll_event_handle(*guard)
     }
 }
 
@@ -292,5 +426,24 @@ mod tests {
 
         let third = windows_impl::acquire_named(&name, false).expect("re-acquire after drop");
         assert!(third.is_primary());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_open_latest_named_event_signals_once() {
+        let name = format!("Local\\cliprs-test-open-latest-{}", std::process::id());
+        let raw = windows_impl::create_named_event(&name).expect("create event");
+        assert!(!windows_impl::poll_event_handle(raw));
+        windows_impl::signal_named_event(&name).expect("signal event");
+        assert!(windows_impl::poll_event_handle(raw));
+        assert!(
+            !windows_impl::poll_event_handle(raw),
+            "auto-reset event must clear after one poll"
+        );
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                raw as *mut std::ffi::c_void,
+            ));
+        }
     }
 }
