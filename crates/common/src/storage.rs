@@ -122,18 +122,17 @@ pub fn is_symlink_or_reparse_point(path: &Path) -> bool {
 }
 
 fn metadata_is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn is_thumbnail_filename(name: &str) -> bool {
