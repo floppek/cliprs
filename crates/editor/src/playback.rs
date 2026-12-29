@@ -2574,9 +2574,7 @@ pub(crate) mod ffmpeg_impl {
                     .expected_pts_secs
                     .as_deref()
                     .and_then(|pts| pts.get(self.frames_emitted as usize).copied())
-                    .unwrap_or_else(|| {
-                        self.start_secs + (self.frames_emitted as f64) / self.effective_fps
-                    });
+                    .unwrap_or(self.start_secs + (self.frames_emitted as f64) / self.effective_fps);
                 self.frames_emitted = self.frames_emitted.saturating_add(1);
 
                 if let Some(min_ts) = min_timestamp_secs {
