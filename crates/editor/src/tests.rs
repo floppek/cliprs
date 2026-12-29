@@ -1698,6 +1698,40 @@ fn playback_seek_h264_vfr_exact_timestamps_and_barcodes() {
             "VFR seek({seek_secs:.4}) got wrong frame"
         );
     }
+
+    // Also verify the cross-platform FFmpeg decoder path (used on macOS/Linux/fallback) directly.
+    let mut fdec =
+        crate::playback::ffmpeg_impl::FfmpegVideoDecoder::open(&vfr_mp4, 0.0, 360, 180, 20.0)
+            .expect("open ffmpeg vfr");
+    let mut fidx = 0usize;
+    while let Some(f) = fdec.next_frame().expect("read ffmpeg vfr") {
+        let expected_secs = expected_pts_us[fidx] as f64 / 1_000_000.0;
+        assert_eq!(
+            decode_frame_barcode(&f.frame),
+            fidx,
+            "FFmpeg VFR continuous frame {fidx} mismatch"
+        );
+        assert!(
+            (f.timestamp_secs - expected_secs).abs() < 0.005,
+            "FFmpeg VFR frame {fidx} ts={} expected={expected_secs}",
+            f.timestamp_secs
+        );
+        fidx += 1;
+    }
+    assert_eq!(fidx, 40);
+    for target_idx in [0usize, 5, 11, 20, 27, 39] {
+        let seek_secs = expected_pts_us[target_idx] as f64 / 1_000_000.0;
+        let mut sfdec = crate::playback::ffmpeg_impl::FfmpegVideoDecoder::open(
+            &vfr_mp4, seek_secs, 360, 180, 20.0,
+        )
+        .expect("seek ffmpeg vfr");
+        let f = sfdec.next_frame().expect("read").expect("frame");
+        assert_eq!(
+            decode_frame_barcode(&f.frame),
+            target_idx,
+            "FFmpeg VFR seek({seek_secs:.4}) got wrong frame"
+        );
+    }
 }
 
 #[test]

@@ -210,6 +210,11 @@ pub struct SettingsView {
     update_state: crate::updates::UpdateCheckState,
     update_rx: Option<crossbeam_channel::Receiver<crate::updates::UpdateCheckState>>,
     update_download: Option<crate::updates::UpdateDownloadHandle>,
+    diag_bundle_rx: Option<
+        crossbeam_channel::Receiver<
+            std::result::Result<crate::logging::DiagnosticBundleReport, String>,
+        >,
+    >,
     hardware_loaded: bool,
 }
 
@@ -260,6 +265,7 @@ impl SettingsView {
             update_state: crate::updates::UpdateCheckState::Idle,
             update_rx: None,
             update_download: None,
+            diag_bundle_rx: None,
             hardware_loaded: false,
         }
     }
@@ -2385,6 +2391,40 @@ impl SettingsView {
     }
 
     fn render_about_diagnostics_group(&mut self, ui: &mut Ui, actions: &mut Vec<SettingsAction>) {
+        if let Some(rx) = &self.diag_bundle_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.diag_bundle_rx = None;
+                    match result {
+                        Ok(report) => {
+                            let name = report
+                                .output_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "cliprs-diagnostics.zip".to_string());
+                            actions.push(SettingsAction::ToastSuccess(format!(
+                                "Saved {name} ({} files, {})",
+                                report.files_included,
+                                format_bytes(report.bytes_written)
+                            )));
+                            let _ = open_folder_selecting(&report.output_path);
+                        }
+                        Err(err) => {
+                            actions.push(SettingsAction::ToastError(format!(
+                                "Could not save diagnostic bundle: {err}"
+                            )));
+                        }
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.diag_bundle_rx = None;
+                }
+            }
+        }
         if let Some(rx) = &self.update_rx {
             if let Ok(state) = rx.try_recv() {
                 self.update_state = state;
@@ -2588,6 +2628,7 @@ impl SettingsView {
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
                     if components::secondary_button(ui, Some(Icon::Folder), "Open logs folder")
                         .on_hover_text(crate::logging::logs_dir().display().to_string())
                         .clicked()
@@ -2599,6 +2640,45 @@ impl SettingsView {
                                 "Failed to open logs folder: {err}"
                             )));
                         }
+                    }
+                    let bundling = self.diag_bundle_rx.is_some();
+                    let label = if bundling {
+                        "Saving…"
+                    } else {
+                        "Save diagnostic bundle"
+                    };
+                    if ui
+                        .add_enabled_ui(!bundling, |ui| {
+                            components::secondary_button(ui, Some(Icon::Download), label)
+                                .on_hover_text(
+                                    "Save a redacted ZIP with system summary, cliprs.log, and crash report",
+                                )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        let default_name = crate::logging::default_diagnostic_bundle_filename();
+                        let default_dir = self.draft.output_dir.clone();
+                        let cfg = self.draft.clone();
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        self.diag_bundle_rx = Some(rx);
+                        let _ = std::thread::Builder::new()
+                            .name("cliprs-diag-bundle".to_string())
+                            .spawn(move || {
+                                let picked = rfd::FileDialog::new()
+                                    .set_title("Save cliprs diagnostic bundle")
+                                    .set_directory(default_dir)
+                                    .set_file_name(&default_name)
+                                    .add_filter("ZIP archive", &["zip"])
+                                    .save_file();
+                                let Some(dest) = picked else {
+                                    // User cancelled dialog — don't emit an error toast.
+                                    return;
+                                };
+                                let res = crate::logging::export_diagnostic_bundle(&dest, &cfg)
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(res);
+                            });
                     }
                 });
             });

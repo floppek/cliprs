@@ -17,8 +17,7 @@ rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 authors = ["cliprs contributors"]
 
-[workspace.lints.cargo]
-unused_dependencies = "allow"
+[workspace.lints]
 
 [workspace.dependencies]
 # Internal workspace crates

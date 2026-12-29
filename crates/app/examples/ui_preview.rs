@@ -247,6 +247,11 @@ fn main() {
     config.close_to_tray = false;
     config.audio.microphone.enabled = false;
     config.audio.voice_chat.enabled = false;
+    // Use obscure bindings so a running cliprs instance does not trigger shortcut-conflict toasts.
+    config.hotkeys.save_clip = "Ctrl+Alt+Shift+F12".to_string();
+    config.hotkeys.toggle_recording = String::new();
+    config.hotkeys.toggle_mic_mute = String::new();
+    config.hotkeys.open_library = String::new();
     config.save(&config_path).expect("save temp preview config");
 
     let (icon_rgba, icon_w, icon_h) = generate_tray_icon_rgba(64, true);

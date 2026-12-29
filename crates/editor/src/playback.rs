@@ -1152,7 +1152,7 @@ mod windows_impl {
     unsafe impl Send for WindowsVideoDecoder {}
 
     impl WindowsVideoDecoder {
-        pub(super) fn open(
+        pub(crate) fn open(
             path: &Path,
             start_secs: f64,
             max_width: u32,
@@ -1313,7 +1313,7 @@ mod windows_impl {
             self.start_secs
         }
 
-        pub(super) fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
+        pub(crate) fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
             self.next_frame_inner(None)
         }
 
@@ -2289,7 +2289,7 @@ mod windows_impl {
 // Non-Windows Persistent FFmpeg Implementation (macOS / Linux)
 // ============================================================================
 
-mod ffmpeg_impl {
+pub(crate) mod ffmpeg_impl {
     use std::io::{ErrorKind, Read};
     use std::path::Path;
     use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
@@ -2332,7 +2332,7 @@ mod ffmpeg_impl {
         })
     }
 
-    pub(super) struct FfmpegVideoDecoder {
+    pub(crate) struct FfmpegVideoDecoder {
         path: std::path::PathBuf,
         child: Option<Child>,
         stdout: Option<ChildStdout>,
@@ -2342,12 +2342,53 @@ mod ffmpeg_impl {
         frame_bytes: usize,
         start_secs: f64,
         effective_fps: f64,
+        expected_pts_secs: Option<Vec<f64>>,
         frames_emitted: u64,
         eof: bool,
     }
 
+    /// Inspect MP4 presentation timestamps to preserve exact frame-0 and frame cadence on VFR clips
+    /// when decoding through FFmpeg (avoids `fps=` resampling shifts on macOS/Linux/fallback).
+    fn mp4_vfr_expected_pts(path: &Path, start_secs: f64) -> Option<Vec<f64>> {
+        if crate::webm_probe::is_webm_path(path) {
+            return None;
+        }
+        let demuxed = crate::demux::parse_mp4(path).ok()?;
+        let mut pts_us: Vec<i64> = demuxed
+            .video
+            .samples
+            .iter()
+            .map(|s| s.pts_us)
+            .filter(|&pts| pts >= 0)
+            .collect();
+        if pts_us.len() < 3 {
+            return None;
+        }
+        pts_us.sort_unstable();
+        let mut min_delta = i64::MAX;
+        let mut max_delta = i64::MIN;
+        for pair in pts_us.windows(2) {
+            let delta = pair[1] - pair[0];
+            if delta > 0 {
+                min_delta = min_delta.min(delta);
+                max_delta = max_delta.max(delta);
+            }
+        }
+        if min_delta == i64::MAX || max_delta - min_delta <= 2_000 {
+            return None;
+        }
+        let start_us = (start_secs * 1_000_000.0).round() as i64;
+        // Tolerance matches FFmpeg's microsecond seek rounding near frame boundaries.
+        let filtered: Vec<f64> = pts_us
+            .into_iter()
+            .filter(|&pts| pts + 500 >= start_us)
+            .map(|pts| pts as f64 / 1_000_000.0)
+            .collect();
+        Some(filtered)
+    }
+
     impl FfmpegVideoDecoder {
-        pub(super) fn open(
+        pub(crate) fn open(
             path: &Path,
             start_secs: f64,
             out_width: u32,
@@ -2363,9 +2404,12 @@ mod ffmpeg_impl {
                     ))
                 })?;
 
-            let vf = format!(
-                "fps={effective_fps:.6},scale={out_width}:{out_height}:flags=fast_bilinear"
-            );
+            let expected_pts_secs = mp4_vfr_expected_pts(path, start_secs);
+            let vf = if expected_pts_secs.is_some() {
+                format!("scale={out_width}:{out_height}:flags=fast_bilinear")
+            } else {
+                format!("fps={effective_fps:.6},scale={out_width}:{out_height}:flags=fast_bilinear")
+            };
 
             let ffmpeg = cliprs_common::find_ffmpeg().ok_or_else(|| {
                 ClipError::Editor(
@@ -2388,7 +2432,11 @@ mod ffmpeg_impl {
             }
             cmd.arg("-i")
                 .arg(path)
-                .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf"])
+                .args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+            if expected_pts_secs.is_some() {
+                cmd.args(["-fps_mode", "passthrough"]);
+            }
+            cmd.arg("-vf")
                 .arg(&vf)
                 .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
                 .stdin(Stdio::null())
@@ -2418,6 +2466,7 @@ mod ffmpeg_impl {
                 frame_bytes,
                 start_secs,
                 effective_fps,
+                expected_pts_secs,
                 frames_emitted: 0,
                 eof: false,
             })
@@ -2435,7 +2484,7 @@ mod ffmpeg_impl {
             self.start_secs
         }
 
-        pub(super) fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
+        pub(crate) fn next_frame(&mut self) -> Result<Option<TimedPreviewFrame>> {
             self.next_frame_inner(None)
         }
 
@@ -2521,8 +2570,13 @@ mod ffmpeg_impl {
                     return Ok(None);
                 }
 
-                let timestamp_secs =
-                    self.start_secs + (self.frames_emitted as f64) / self.effective_fps;
+                let timestamp_secs = self
+                    .expected_pts_secs
+                    .as_deref()
+                    .and_then(|pts| pts.get(self.frames_emitted as usize).copied())
+                    .unwrap_or_else(|| {
+                        self.start_secs + (self.frames_emitted as f64) / self.effective_fps
+                    });
                 self.frames_emitted = self.frames_emitted.saturating_add(1);
 
                 if let Some(min_ts) = min_timestamp_secs {

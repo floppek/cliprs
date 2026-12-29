@@ -201,8 +201,6 @@ jobs:
 
   build-macos:
     name: Package macOS Apple Silicon (.app & .dmg)
-    # Temporarily paused while macOS VFR test failure is resolved.
-    if: false
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -258,31 +256,95 @@ jobs:
     permissions:
       contents: write
     name: Publish GitHub Release
-    needs: [build-windows]
+    needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout CHANGELOG.md
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - name: Download Windows artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cliprs-windows-x86_64
           path: release-assets
 
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cliprs-macos-arm64
+          path: release-assets
+
       - name: Combine SHA-256 checksums
         run: |
           set -euo pipefail
-          cat release-assets/SHA256SUMS-windows.txt \
+          cat release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt \
             | tr -d '\r' \
             | sort -k2 > release-assets/SHA256SUMS.txt
-          rm -f release-assets/SHA256SUMS-windows.txt
+          rm -f release-assets/SHA256SUMS-windows.txt release-assets/SHA256SUMS-macos.txt
           cat release-assets/SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          python3 - "$VER" "$TAG" "$REPO" <<'PY'
+          import os, re, subprocess, sys
+          ver, tag, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          text = open("CHANGELOG.md", encoding="utf-8").read().replace("\r\n", "\n")
+          m = re.search(rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text)
+          if m and m.group(1).strip():
+              body = m.group(1).strip() + "\n"
+              prev = ""
+              try:
+                  tags = subprocess.check_output(["git", "tag", "--sort=-v:refname"], text=True).splitlines()
+                  idx = tags.index(tag)
+                  if idx + 1 < len(tags):
+                      prev = tags[idx + 1]
+              except Exception:
+                  pass
+              if prev:
+                  body += f"\n**Full Changelog**: https://github.com/{repo}/compare/{prev}...{tag}\n"
+              open("release-notes.md", "w", encoding="utf-8").write(body)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("found=true\n")
+              print(f"Extracted CHANGELOG.md section for [{ver}]")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("found=false\n")
+              print(f"No CHANGELOG.md section found for [{ver}]; falling back to auto-generated notes")
+          PY
+
+      - name: Create GitHub Release (from CHANGELOG.md)
+        if: steps.notes.outputs.found == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85af677262 # v2
+        with:
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: |
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/cliprs-installer.ps1
+            release-assets/*.dmg
+            release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release (auto-generated fallback)
+        if: steps.notes.outputs.found != 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85af677262 # v2
         with:
           generate_release_notes: true
           files: |
             release-assets/*.exe
             release-assets/*.zip
             release-assets/cliprs-installer.ps1
+            release-assets/*.dmg
             release-assets/SHA256SUMS.txt
