@@ -2,6 +2,20 @@
 
 All notable changes to `cliprs` are documented in this file.
 
+## [0.3.9] - 2026-12-29
+
+### New
+- **Automatic storage cleanup** — set a maximum library size (`10 GB`–`100 GB`) or maximum clip age (`7d`–`90d`) in **Settings → Storage** to automatically remove your oldest non-favorite clips after saving. Favorite clips and the clip currently open in the Editor are always protected, and you can trigger cleanup manually with **Run cleanup now**.
+- **Library multi-select & bulk actions** — select multiple clips with the card checkbox, `Ctrl+Click`, or `Shift+Click` for ranges, then **Favorite/Unfavorite**, **Delete**, or **Select all** from the bottom action bar (`Esc` clears selection).
+- **Playback speed & frame stepping in the Editor** — cycle preview speed between `0.25×`, `0.5×`, `1×`, and `2×` with synchronized audio, and press `,` or `.` to step backward/forward one frame at a time.
+- **One-click diagnostic bundle** — **Settings → About** now includes a **Save diagnostic bundle** button that exports a redacted `.zip` with system info, encoder details, and logs for bug reports.
+
+### Fixed
+- **macOS & VFR playback timestamps** — fixed variable-frame-rate MP4 playback in the FFmpeg decoder so frame timestamps stay exact without shifting frame 0, restoring native macOS (`.dmg`) release builds.
+
+### Improved
+- **Automatic GitHub Release notes** — release pages now populate directly from `CHANGELOG.md`.
+
 ## [0.3.8] - 2026-12-28
 
 ### New

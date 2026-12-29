@@ -1,11 +1,11 @@
 //! Free-space checks, safe cache scanning/cleanup, latest-clip discovery, and collision-safe
 //! screenshot path helpers for `cliprs`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use directories::BaseDirs;
@@ -625,6 +625,297 @@ pub fn find_latest_completed_clip(output_dir: &Path) -> Option<PathBuf> {
 }
 
 // ============================================================================
+// Automatic Clip Retention & Storage Quota Cleanup (Favorites-Protected)
+// ============================================================================
+
+/// Decimal gigabyte multiplier (`1 GB = 10^9 bytes`) matching cliprs UI size display.
+pub const BYTES_PER_GB: u64 = 1_000_000_000;
+
+/// Automatic clip retention rules configured by the user in `Settings → Storage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Delete non-favorite clips older than this many days (`None` = disabled).
+    pub auto_delete_after_days: Option<u32>,
+    /// Keep total library size at or below this many GB by deleting oldest non-favorites (`None` = disabled).
+    pub max_library_gb: Option<u32>,
+}
+
+impl RetentionPolicy {
+    pub const fn is_enabled(self) -> bool {
+        self.auto_delete_after_days.is_some() || self.max_library_gb.is_some()
+    }
+}
+
+/// A single completed clip selected for deletion by a retention plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionCandidate {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified: SystemTime,
+}
+
+/// Dry-run plan returned by [`plan_clip_retention`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionPlan {
+    pub total_clips: usize,
+    pub total_bytes: u64,
+    pub protected_favorites_count: usize,
+    pub protected_favorites_bytes: u64,
+    pub candidates_to_delete: Vec<RetentionCandidate>,
+    pub bytes_to_free: u64,
+}
+
+/// Result returned by [`execute_clip_retention`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionCleanupReport {
+    pub deleted_paths: Vec<PathBuf>,
+    pub deleted_count: usize,
+    pub freed_bytes: u64,
+    pub protected_favorites_count: usize,
+    pub skipped_errors: usize,
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        s.into_owned()
+    }
+}
+
+/// Compute which completed clips in `clips_dir` would be removed under `policy`.
+///
+/// Safety guarantees:
+/// - Never touches symlinks, Windows reparse points/junctions, subdirectories (e.g. `Screenshots`),
+///   or non-clip files (`.toml`, `.png`, `.json`, `.part`).
+/// - Never selects clips present in `favorites` or `protect_paths` (e.g. currently open in Editor
+///   or just saved).
+pub fn plan_clip_retention(
+    clips_dir: &Path,
+    policy: RetentionPolicy,
+    favorites: &BTreeSet<PathBuf>,
+    protect_paths: &HashSet<PathBuf>,
+    now: SystemTime,
+) -> Result<RetentionPlan> {
+    let max_age_secs = policy
+        .auto_delete_after_days
+        .map(|days| u64::from(days).saturating_mul(86_400));
+    let max_bytes = policy
+        .max_library_gb
+        .map(|gb| u64::from(gb).saturating_mul(BYTES_PER_GB));
+    plan_clip_retention_with_limits(
+        clips_dir,
+        max_age_secs,
+        max_bytes,
+        favorites,
+        protect_paths,
+        now,
+    )
+}
+
+pub(crate) fn plan_clip_retention_with_limits(
+    clips_dir: &Path,
+    max_age_secs: Option<u64>,
+    max_bytes: Option<u64>,
+    favorites: &BTreeSet<PathBuf>,
+    protect_paths: &HashSet<PathBuf>,
+    now: SystemTime,
+) -> Result<RetentionPlan> {
+    if !clips_dir.is_dir() {
+        return Ok(RetentionPlan::default());
+    }
+    if is_symlink_or_reparse_point(clips_dir) {
+        return Err(ClipError::InvalidArgument(format!(
+            "refusing to run retention cleanup on symlink or junction clips folder: {}",
+            clips_dir.display()
+        )));
+    }
+
+    let fav_keys: HashSet<String> = favorites.iter().map(|p| normalize_path_key(p)).collect();
+    let protect_keys: HashSet<String> = protect_paths
+        .iter()
+        .map(|p| normalize_path_key(p))
+        .collect();
+
+    let mut plan = RetentionPlan::default();
+    let mut removable: Vec<RetentionCandidate> = Vec::new();
+
+    let entries = fs::read_dir(clips_dir)?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_completed_clip_name(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata_is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let size_bytes = meta.len();
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        plan.total_clips = plan.total_clips.saturating_add(1);
+        plan.total_bytes = plan.total_bytes.saturating_add(size_bytes);
+
+        let key = normalize_path_key(&path);
+        if fav_keys.contains(&key) {
+            plan.protected_favorites_count = plan.protected_favorites_count.saturating_add(1);
+            plan.protected_favorites_bytes =
+                plan.protected_favorites_bytes.saturating_add(size_bytes);
+            continue;
+        }
+        if protect_keys.contains(&key) {
+            continue;
+        }
+        removable.push(RetentionCandidate {
+            path,
+            size_bytes,
+            modified,
+        });
+    }
+
+    if max_age_secs.is_none() && max_bytes.is_none() {
+        return Ok(plan);
+    }
+
+    // Oldest clips first, deterministic tie-breaker by filename.
+    removable.sort_by(|a, b| {
+        a.modified
+            .cmp(&b.modified)
+            .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+    });
+
+    let mut selected = vec![false; removable.len()];
+    let mut remaining_bytes = plan.total_bytes;
+
+    // Phase 1: age-based cleanup.
+    if let Some(limit_secs) = max_age_secs {
+        let cutoff = now
+            .checked_sub(Duration::from_secs(limit_secs))
+            .unwrap_or(UNIX_EPOCH);
+        for (idx, item) in removable.iter().enumerate() {
+            if item.modified < cutoff {
+                selected[idx] = true;
+                remaining_bytes = remaining_bytes.saturating_sub(item.size_bytes);
+            }
+        }
+    }
+
+    // Phase 2: total library size quota (oldest non-favorites pruned until <= max_bytes).
+    if let Some(limit_bytes) = max_bytes {
+        for (idx, item) in removable.iter().enumerate() {
+            if remaining_bytes <= limit_bytes {
+                break;
+            }
+            if !selected[idx] {
+                selected[idx] = true;
+                remaining_bytes = remaining_bytes.saturating_sub(item.size_bytes);
+            }
+        }
+    }
+
+    for (idx, item) in removable.into_iter().enumerate() {
+        if selected[idx] {
+            plan.bytes_to_free = plan.bytes_to_free.saturating_add(item.size_bytes);
+            plan.candidates_to_delete.push(item);
+        }
+    }
+
+    Ok(plan)
+}
+
+/// Execute automatic retention cleanup inside `clips_dir`, deleting only completed non-favorite
+/// clips that exceed `policy`.
+pub fn execute_clip_retention(
+    clips_dir: &Path,
+    policy: RetentionPolicy,
+    favorites: &BTreeSet<PathBuf>,
+    protect_paths: &HashSet<PathBuf>,
+) -> Result<RetentionCleanupReport> {
+    if !policy.is_enabled() {
+        return Ok(RetentionCleanupReport::default());
+    }
+    let max_age_secs = policy
+        .auto_delete_after_days
+        .map(|days| u64::from(days).saturating_mul(86_400));
+    let max_bytes = policy
+        .max_library_gb
+        .map(|gb| u64::from(gb).saturating_mul(BYTES_PER_GB));
+    execute_clip_retention_with_limits(
+        clips_dir,
+        max_age_secs,
+        max_bytes,
+        favorites,
+        protect_paths,
+        SystemTime::now(),
+    )
+}
+
+pub(crate) fn execute_clip_retention_with_limits(
+    clips_dir: &Path,
+    max_age_secs: Option<u64>,
+    max_bytes: Option<u64>,
+    favorites: &BTreeSet<PathBuf>,
+    protect_paths: &HashSet<PathBuf>,
+    now: SystemTime,
+) -> Result<RetentionCleanupReport> {
+    let plan = plan_clip_retention_with_limits(
+        clips_dir,
+        max_age_secs,
+        max_bytes,
+        favorites,
+        protect_paths,
+        now,
+    )?;
+
+    let mut report = RetentionCleanupReport {
+        protected_favorites_count: plan.protected_favorites_count,
+        ..RetentionCleanupReport::default()
+    };
+
+    if plan.candidates_to_delete.is_empty() {
+        return Ok(report);
+    }
+
+    let canon_dir = fs::canonicalize(clips_dir)?;
+    for cand in plan.candidates_to_delete {
+        let Ok(meta) = fs::symlink_metadata(&cand.path) else {
+            continue;
+        };
+        if metadata_is_symlink_or_reparse(&meta) || !meta.is_file() {
+            report.skipped_errors = report.skipped_errors.saturating_add(1);
+            continue;
+        }
+        let parent_ok = cand
+            .path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|p| p == canon_dir);
+        if !parent_ok {
+            report.skipped_errors = report.skipped_errors.saturating_add(1);
+            continue;
+        }
+        match fs::remove_file(&cand.path) {
+            Ok(()) => {
+                report.deleted_count = report.deleted_count.saturating_add(1);
+                report.freed_bytes = report.freed_bytes.saturating_add(cand.size_bytes);
+                report.deleted_paths.push(cand.path);
+            }
+            Err(_) => {
+                report.skipped_errors = report.skipped_errors.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+// ============================================================================
 // Screenshot Naming Helpers (#2)
 // ============================================================================
 
@@ -935,5 +1226,108 @@ mod tests {
 
         assert!(clear_cache_in(&cache_root, &link, CacheClearScope::All).is_err());
         assert!(victim.exists(), "symlink target file must be untouched");
+    }
+
+    #[test]
+    fn retention_cleanup_prunes_oldest_non_favorites_and_protects_favorites_and_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let screenshots = dir.path().join("Screenshots");
+        fs::create_dir_all(&screenshots).unwrap();
+        let shot = screenshots.join("shot.png");
+        fs::write(&shot, vec![9u8; 500]).unwrap();
+        let notes = dir.path().join("readme.txt");
+        fs::write(&notes, b"keep-me").unwrap();
+
+        let fav_oldest = dir.path().join("01_fav_oldest.mp4");
+        fs::write(&fav_oldest, vec![1u8; 400]).unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let old_regular = dir.path().join("02_old_regular.mp4");
+        fs::write(&old_regular, vec![2u8; 400]).unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let active_open = dir.path().join("03_active_open.mp4");
+        fs::write(&active_open, vec![3u8; 400]).unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let newest_regular = dir.path().join("04_newest_regular.webm");
+        fs::write(&newest_regular, vec![4u8; 400]).unwrap();
+
+        let mut favorites = BTreeSet::new();
+        favorites.insert(fav_oldest.clone());
+
+        let mut protected = HashSet::new();
+        protected.insert(active_open.clone());
+
+        // Total = 1600 B across 4 clips. Quota = 1000 B -> should prune old_regular (400 B)
+        // and newest_regular (400 B) to get down to 800 B, while keeping fav_oldest and active_open.
+        // Wait: let's test quota = 1200 B first so only old_regular is deleted, newest_regular survives.
+        let plan = plan_clip_retention_with_limits(
+            dir.path(),
+            None,
+            Some(1200),
+            &favorites,
+            &protected,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(plan.total_clips, 4);
+        assert_eq!(plan.total_bytes, 1600);
+        assert_eq!(plan.protected_favorites_count, 1);
+        assert_eq!(plan.protected_favorites_bytes, 400);
+        assert_eq!(plan.candidates_to_delete.len(), 1);
+        assert_eq!(plan.candidates_to_delete[0].path, old_regular);
+        assert_eq!(plan.bytes_to_free, 400);
+
+        let report = execute_clip_retention_with_limits(
+            dir.path(),
+            None,
+            Some(1200),
+            &favorites,
+            &protected,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(report.deleted_count, 1);
+        assert_eq!(report.freed_bytes, 400);
+        assert_eq!(report.deleted_paths, vec![old_regular.clone()]);
+        assert_eq!(report.protected_favorites_count, 1);
+        assert!(!old_regular.exists());
+        assert!(fav_oldest.exists(), "favorite must never be auto-deleted");
+        assert!(active_open.exists(), "protected active clip must stay");
+        assert!(
+            newest_regular.exists(),
+            "newest clip within quota must stay"
+        );
+        assert!(shot.exists(), "screenshots must never be touched");
+        assert!(notes.exists(), "non-clip files must never be touched");
+    }
+
+    #[test]
+    fn retention_cleanup_by_age_protects_favorites_and_recent_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_fav = dir.path().join("fav.mp4");
+        let old_clip = dir.path().join("old.mp4");
+        fs::write(&old_fav, vec![1u8; 300]).unwrap();
+        fs::write(&old_clip, vec![2u8; 300]).unwrap();
+
+        let mut favorites = BTreeSet::new();
+        favorites.insert(old_fav.clone());
+
+        // Simulate `now` being 10 days in the future with a 7-day retention limit.
+        let future_now = SystemTime::now() + Duration::from_secs(10 * 86_400);
+        let report = execute_clip_retention_with_limits(
+            dir.path(),
+            Some(7 * 86_400),
+            None,
+            &favorites,
+            &HashSet::new(),
+            future_now,
+        )
+        .unwrap();
+        assert_eq!(report.deleted_count, 1);
+        assert_eq!(report.deleted_paths, vec![old_clip.clone()]);
+        assert!(!old_clip.exists());
+        assert!(old_fav.exists());
     }
 }

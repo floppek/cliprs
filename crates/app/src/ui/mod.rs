@@ -179,6 +179,11 @@ enum BgUiEvent {
         error: Option<String>,
     },
     RefreshTray,
+    RetentionCleanupDone {
+        report: cliprs_common::storage::RetentionCleanupReport,
+        manual: bool,
+        error: Option<String>,
+    },
 }
 
 /// Action returned by the compact amber capture-fallback / Screen Recording permission banner.
@@ -364,6 +369,7 @@ pub struct CliprsApp {
     last_tray_refresh: Instant,
     stop_bg: Arc<AtomicBool>,
     bg_cmd_tx: Sender<BgCommand>,
+    bg_ui_tx: Sender<BgUiEvent>,
     bg_ui_rx: Receiver<BgUiEvent>,
     bg_worker: Option<JoinHandle<()>>,
     quick_compress: Option<QuickCompressJob>,
@@ -560,7 +566,7 @@ impl CliprsApp {
             stop_flag: Arc::clone(&stop_bg),
             cmd_rx: bg_cmd_rx,
             test_hotkey_rx: None,
-            ui_tx: bg_ui_tx,
+            ui_tx: bg_ui_tx.clone(),
             egui_ctx: cc.egui_ctx.clone(),
         };
         let bg_worker = spawn_bg_dispatcher(bg_ctx);
@@ -590,6 +596,7 @@ impl CliprsApp {
             last_tray_refresh: Instant::now(),
             stop_bg,
             bg_cmd_tx,
+            bg_ui_tx,
             bg_ui_rx,
             bg_worker,
             quick_compress: None,
@@ -830,6 +837,74 @@ impl CliprsApp {
         }
     }
 
+    /// Persist automatic retention limits (`max_library_gb`, `auto_delete_after_days`) without
+    /// restarting the live capture/encoding pipeline.
+    fn apply_retention_policy(&mut self, policy: cliprs_common::storage::RetentionPolicy) {
+        if self.config.max_library_gb == policy.max_library_gb
+            && self.config.auto_delete_after_days == policy.auto_delete_after_days
+        {
+            return;
+        }
+        let mut updated = self.config.clone();
+        updated.max_library_gb = policy.max_library_gb;
+        updated.auto_delete_after_days = policy.auto_delete_after_days;
+        if let Err(err) = updated.save(&self.config_path) {
+            self.show_toast(
+                ToastKind::Error,
+                format!("Failed to save cleanup settings: {err}"),
+            );
+            return;
+        }
+        self.config.max_library_gb = policy.max_library_gb;
+        self.config.auto_delete_after_days = policy.auto_delete_after_days;
+        self.sync_shared_config();
+    }
+
+    /// Run automatic retention cleanup on a background thread (never blocking UI or replay buffer).
+    fn spawn_retention_cleanup(&self, extra_protected: Option<&Path>, manual: bool, ctx: &Context) {
+        let policy = cliprs_common::storage::RetentionPolicy {
+            auto_delete_after_days: self.config.auto_delete_after_days,
+            max_library_gb: self.config.max_library_gb,
+        };
+        if !policy.is_enabled() {
+            return;
+        }
+        let clips_dir = self.config.output_dir.clone();
+        let favorites = self.config.favorites.clone();
+        let mut protected = std::collections::HashSet::new();
+        if let Some(open) = self.editor.current_clip_path() {
+            protected.insert(open.to_path_buf());
+        }
+        if let Some(extra) = extra_protected {
+            protected.insert(extra.to_path_buf());
+        }
+        let tx = self.bg_ui_tx.clone();
+        let repaint_ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("cliprs-retention".to_string())
+            .spawn(move || {
+                match cliprs_common::storage::execute_clip_retention(
+                    &clips_dir, policy, &favorites, &protected,
+                ) {
+                    Ok(report) => {
+                        let _ = tx.try_send(BgUiEvent::RetentionCleanupDone {
+                            report,
+                            manual,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.try_send(BgUiEvent::RetentionCleanupDone {
+                            report: Default::default(),
+                            manual,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+                repaint_ctx.request_repaint();
+            });
+    }
+
     fn sync_shared_nestrip(&self) {
         let mut shared = self.shared_nestrip.lock();
         shared.credentials = self.nestrip_credentials.clone();
@@ -883,6 +958,42 @@ impl CliprsApp {
             if info.file_path == path {
                 info.is_favorite = is_now_fav;
             }
+        }
+    }
+
+    fn bulk_set_favorites(&mut self, paths: Vec<PathBuf>, favorite: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut favorites = self.config.favorites.clone();
+        let mut changed = 0usize;
+        for path in &paths {
+            let did_change = if favorite {
+                favorites.insert(path.clone())
+            } else {
+                favorites.remove(path)
+            };
+            if did_change {
+                changed = changed.saturating_add(1);
+            }
+            if self.editor.current_clip_path() == Some(path.as_path()) {
+                self.editor.set_current_clip_favorite(favorite);
+            }
+            if let Some(ref mut info) = self.clip_info_modal {
+                if &info.file_path == path {
+                    info.is_favorite = favorite;
+                }
+            }
+        }
+        if changed > 0 {
+            self.store_favorites(favorites);
+            let word = if changed == 1 { "clip" } else { "clips" };
+            let msg = if favorite {
+                format!("Added {changed} {word} to favorites")
+            } else {
+                format!("Removed {changed} {word} from favorites")
+            };
+            self.show_toast(ToastKind::Info, msg);
         }
     }
 
@@ -1700,12 +1811,14 @@ impl CliprsApp {
                             ),
                         );
                     }
+                    let saved_path = report.output_path.clone();
                     self.library.index_saved(
                         report.output_path,
                         &self.config.output_dir,
                         ctx.clone(),
                     );
                     self.settings.refresh_storage_usage();
+                    self.spawn_retention_cleanup(Some(&saved_path), false, ctx);
                     force_tray_refresh = true;
                 }
                 BgUiEvent::ShowWindow => {
@@ -1800,6 +1913,49 @@ impl CliprsApp {
                 }
                 BgUiEvent::RefreshTray => {
                     force_tray_refresh = true;
+                }
+                BgUiEvent::RetentionCleanupDone {
+                    report,
+                    manual,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        if manual {
+                            self.show_toast(
+                                ToastKind::Error,
+                                format!("Automatic cleanup failed: {err}"),
+                            );
+                        } else {
+                            tracing::warn!(error = %err, "automatic clip retention cleanup failed");
+                        }
+                    } else if report.deleted_count > 0 {
+                        for path in &report.deleted_paths {
+                            self.library.remove_clip_by_path(path);
+                        }
+                        self.settings.refresh_storage_usage();
+                        let word = if report.deleted_count == 1 {
+                            "clip"
+                        } else {
+                            "clips"
+                        };
+                        self.show_toast(
+                            if manual {
+                                ToastKind::Success
+                            } else {
+                                ToastKind::Info
+                            },
+                            format!(
+                                "Auto-cleanup removed {} old {word} ({} freed)",
+                                report.deleted_count,
+                                format_bytes(report.freed_bytes)
+                            ),
+                        );
+                    } else if manual {
+                        self.show_toast(
+                            ToastKind::Info,
+                            "All clips are within your cleanup limits.",
+                        );
+                    }
                 }
             }
         }
@@ -2646,8 +2802,16 @@ impl eframe::App for CliprsApp {
                                 LibraryAction::ToggleFavorite(path) => {
                                     self.toggle_favorite_for_path(path);
                                 }
+                                LibraryAction::BulkSetFavorite { paths, favorite } => {
+                                    self.bulk_set_favorites(paths, favorite);
+                                }
                                 LibraryAction::DeleteClip(path) => {
                                     self.delete_clip(&path);
+                                }
+                                LibraryAction::DeleteClips(paths) => {
+                                    for path in &paths {
+                                        self.delete_clip(path);
+                                    }
                                 }
                                 LibraryAction::OpenClipsFolder => {
                                     let _ = std::fs::create_dir_all(&self.config.output_dir);
@@ -2713,6 +2877,12 @@ impl eframe::App for CliprsApp {
                                 }
                                 SettingsAction::ApplyEditorPreferences(prefs) => {
                                     self.apply_editor_preferences(prefs, true);
+                                }
+                                SettingsAction::ApplyRetentionPolicy(policy) => {
+                                    self.apply_retention_policy(policy);
+                                }
+                                SettingsAction::RunRetentionCleanup => {
+                                    self.spawn_retention_cleanup(None, true, &ctx);
                                 }
                                 SettingsAction::CacheCleared(scope) => {
                                     if matches!(

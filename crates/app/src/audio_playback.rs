@@ -81,6 +81,8 @@ struct SharedAudioState {
     trim_end_frame: AtomicU64,
     /// Whether playback seamlessly wraps from `trim_end_frame` back to `trim_start_frame`.
     loop_selection: AtomicBool,
+    /// Playback speed multiplier (`0.25..=2.0`, default `1.0`) stored as `f64::to_bits`.
+    playback_rate_bits: AtomicU64,
     /// Loaded mixer source sample rate (Hz, typically `48_000`).
     source_sample_rate: AtomicU64,
     /// Total stereo frames across all loaded audio tracks (`0` when empty or unloaded).
@@ -100,6 +102,7 @@ impl SharedAudioState {
             trim_start_frame: AtomicU64::new(0),
             trim_end_frame: AtomicU64::new(0),
             loop_selection: AtomicBool::new(false),
+            playback_rate_bits: AtomicU64::new(1.0_f64.to_bits()),
             source_sample_rate: AtomicU64::new(u64::from(PREVIEW_AUDIO_SAMPLE_RATE)),
             total_frames: AtomicU64::new(0),
             mixer_slot: Mutex::new(LoadedMixerSlot::default()),
@@ -437,12 +440,20 @@ impl CallbackRenderState {
         debug_assert_eq!(mixer.channels(), PREVIEW_AUDIO_CHANNELS);
 
         let src_rate = mixer.sample_rate().max(1);
-        let step = if self.dst_sample_rate == src_rate {
+        let playback_rate = {
+            let raw = f64::from_bits(self.shared.playback_rate_bits.load(Ordering::Acquire));
+            if raw.is_finite() {
+                raw.clamp(0.25, 2.0)
+            } else {
+                1.0
+            }
+        };
+        let is_one_to_one = self.dst_sample_rate == src_rate && (playback_rate - 1.0).abs() < 1e-6;
+        let step = if is_one_to_one {
             1.0
         } else {
-            f64::from(src_rate) / f64::from(self.dst_sample_rate)
+            (f64::from(src_rate) / f64::from(self.dst_sample_rate)) * playback_rate
         };
-        let is_one_to_one = self.dst_sample_rate == src_rate;
 
         let tracks = &mixer.tracks().tracks;
         let track_count = tracks.len().min(MAX_CALLBACK_TRACKS);
@@ -693,6 +704,28 @@ impl LiveAudioPreview {
         let frame = self.shared.secs_to_frame(secs);
         self.shared.playhead_frame.store(frame, Ordering::Release);
         self.shared.seek_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Update playback speed multiplier (`0.25..=2.0`, default `1.0`) atomically.
+    pub fn set_playback_rate(&self, rate: f64) {
+        let clamped = if rate.is_finite() {
+            rate.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        self.shared
+            .playback_rate_bits
+            .store(clamped.to_bits(), Ordering::Release);
+    }
+
+    /// Current playback speed multiplier (`0.25..=2.0`).
+    pub fn playback_rate(&self) -> f64 {
+        let raw = f64::from_bits(self.shared.playback_rate_bits.load(Ordering::Acquire));
+        if raw.is_finite() {
+            raw.clamp(0.25, 2.0)
+        } else {
+            1.0
+        }
     }
 
     /// Update the active `[in_secs, out_secs]` trim bounds and loop toggle atomically.
@@ -1557,5 +1590,56 @@ mod tests {
         assert!((stop_out[0] - 0.5).abs() < 1e-4);
         assert_eq!(stop_out[499 * 2], 0.0);
         assert_eq!(stop_out[499 * 2 + 1], 0.0);
+    }
+
+    #[test]
+    fn callback_respects_playback_rate_scaling() {
+        let total = 48_000usize;
+        let samples = vec![0.25f32; total * 2];
+        let mixer = Arc::new(AudioPreviewMixer::new(cliprs_editor::DecodedAudioTracks {
+            sample_rate: 48_000,
+            channels: 2,
+            tracks: vec![DecodedAudioTrack {
+                track_index: 0,
+                sample_rate: 48_000,
+                channels: 2,
+                truncated: false,
+                samples,
+            }],
+        }));
+
+        let shared = Arc::new(SharedAudioState::new());
+        shared.source_sample_rate.store(48_000, Ordering::Release);
+        shared.total_frames.store(total as u64, Ordering::Release);
+        {
+            let mut slot = shared.mixer_slot.lock();
+            slot.generation = 1;
+            slot.mixer = Some(mixer);
+        }
+        shared.playing.store(true, Ordering::Release);
+
+        // 0.5x speed: 1000 output frames advances cursor by ~500 source frames.
+        shared
+            .playback_rate_bits
+            .store(0.5_f64.to_bits(), Ordering::Release);
+        let mut cb = CallbackRenderState::new(Arc::clone(&shared), 48_000, 2);
+        let mut buf = vec![0.0f32; 1_000 * 2];
+        cb.fill_buffer(&mut buf);
+        assert!(
+            (cb.cursor_frames - 500.0).abs() < 1e-6,
+            "0.5x cursor expected 500, got {}",
+            cb.cursor_frames
+        );
+
+        // 2.0x speed: next 1000 output frames advances cursor by ~2000 source frames (to ~2500).
+        shared
+            .playback_rate_bits
+            .store(2.0_f64.to_bits(), Ordering::Release);
+        cb.fill_buffer(&mut buf);
+        assert!(
+            (cb.cursor_frames - 2_500.0).abs() < 1e-6,
+            "2.0x cursor expected 2500, got {}",
+            cb.cursor_frames
+        );
     }
 }

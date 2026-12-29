@@ -4,7 +4,7 @@
 
 No account required. No ads. No watermarks. No telemetry. **Zero disk writes while buffering.**
 
-[![Latest Release v0.3.8](https://img.shields.io/badge/release-v0.3.8-blue)](https://github.com/floppek/cliprs/releases/latest)
+[![Latest Release v0.3.9](https://img.shields.io/badge/release-v0.3.9-blue)](https://github.com/floppek/cliprs/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)](#license)
 
 ---
@@ -21,8 +21,8 @@ No account required. No ads. No watermarks. No telemetry. **Zero disk writes whi
 
 Grab the latest published build from [**GitHub Releases**](https://github.com/floppek/cliprs/releases/latest):
 
-- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.8-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
-- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.8-macos-arm64.dmg`
+- **Windows 10 / 11 (`x86_64`)** — `cliprs-v0.3.9-windows-x86_64.exe` (single file, no FFmpeg needed for MP4)
+- **macOS 13+ (Apple Silicon)** — `cliprs-v0.3.9-macos-arm64.dmg`
 
 > **Windows & macOS only for now** — Linux support is paused and will return later.
 >

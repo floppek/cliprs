@@ -76,6 +76,8 @@ pub enum SettingsAction {
     ApplyHotkeys(HotkeyConfig),
     ApplyGeneralPreferences(GeneralPreferencesPatch),
     ApplyEditorPreferences(EditorPreferences),
+    ApplyRetentionPolicy(storage::RetentionPolicy),
+    RunRetentionCleanup,
     CacheCleared(CacheClearScope),
     RebuildLibraryMetadata,
     SaveNestripSecrets {
@@ -120,6 +122,10 @@ impl fmt::Debug for SettingsAction {
                 .debug_tuple("ApplyEditorPreferences")
                 .field(prefs)
                 .finish(),
+            Self::ApplyRetentionPolicy(policy) => {
+                f.debug_tuple("ApplyRetentionPolicy").field(policy).finish()
+            }
+            Self::RunRetentionCleanup => f.write_str("RunRetentionCleanup"),
             Self::CacheCleared(scope) => f.debug_tuple("CacheCleared").field(scope).finish(),
             Self::RebuildLibraryMetadata => f.write_str("RebuildLibraryMetadata"),
             Self::SaveNestripSecrets {
@@ -1962,6 +1968,123 @@ impl SettingsView {
             self.cache_manager.start_clean_unused(ui.ctx(), &clips_dir);
         } else if rebuild_clicked {
             self.cache_manager.start_rebuild(ui.ctx(), &clips_dir);
+        }
+
+        ui.add_space(SPACE_6);
+        self.render_auto_cleanup_group(ui, active_config, actions);
+    }
+
+    fn render_auto_cleanup_group(
+        &mut self,
+        ui: &mut Ui,
+        active_config: &AppConfig,
+        actions: &mut Vec<SettingsAction>,
+    ) {
+        let mut policy_changed = false;
+        let fav_count = active_config.favorites.len();
+        let fav_note = if fav_count == 1 {
+            "1 favorite clip is protected and will never be auto-deleted.".to_string()
+        } else if fav_count > 1 {
+            format!("{fav_count} favorite clips are protected and will never be auto-deleted.")
+        } else {
+            "Favorite clips are always protected and never auto-deleted.".to_string()
+        };
+
+        let policy_enabled =
+            self.draft.max_library_gb.is_some() || self.draft.auto_delete_after_days.is_some();
+
+        let mut run_now_clicked = false;
+        settings_group_with_action(
+            ui,
+            "Automatic cleanup",
+            |ui| {
+                if ui
+                    .add_enabled_ui(policy_enabled, |ui| {
+                        components::ghost_button(ui, Some(Icon::Trash), "Run cleanup now")
+                    })
+                    .inner
+                    .on_hover_text(if policy_enabled {
+                        "Prune oldest non-favorite clips that exceed your limits right now"
+                    } else {
+                        "Enable a library size limit or clip age limit first"
+                    })
+                    .clicked()
+                {
+                    run_now_clicked = true;
+                }
+            },
+            |ui| {
+                components::settings_row(
+                    ui,
+                    "Maximum library size",
+                    Some("Automatically delete oldest non-favorite clips when exceeded"),
+                    |ui| {
+                        let mut current = self.draft.max_library_gb;
+                        if components::segmented_control(
+                            ui,
+                            "settings_max_library_gb",
+                            &mut current,
+                            &[
+                                (None, "Off"),
+                                (Some(10), "10 GB"),
+                                (Some(25), "25 GB"),
+                                (Some(50), "50 GB"),
+                                (Some(100), "100 GB"),
+                            ],
+                        ) {
+                            self.draft.max_library_gb = current;
+                            policy_changed = true;
+                        }
+                    },
+                );
+                components::settings_divider(ui);
+
+                components::settings_row(
+                    ui,
+                    "Delete clips older than",
+                    Some("Automatically remove non-favorite clips past this age"),
+                    |ui| {
+                        let mut current = self.draft.auto_delete_after_days;
+                        if components::segmented_control(
+                            ui,
+                            "settings_auto_delete_days",
+                            &mut current,
+                            &[
+                                (None, "Off"),
+                                (Some(7), "7d"),
+                                (Some(14), "14d"),
+                                (Some(30), "30d"),
+                                (Some(90), "90d"),
+                            ],
+                        ) {
+                            self.draft.auto_delete_after_days = current;
+                            policy_changed = true;
+                        }
+                    },
+                );
+
+                ui.add_space(SPACE_2);
+                ui.label(
+                    RichText::new(format!(
+                        "{fav_note} Runs automatically after saving new clips."
+                    ))
+                    .font(font_regular(11.5))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(SPACE_3);
+            },
+        );
+
+        if policy_changed {
+            actions.push(SettingsAction::ApplyRetentionPolicy(
+                storage::RetentionPolicy {
+                    auto_delete_after_days: self.draft.auto_delete_after_days,
+                    max_library_gb: self.draft.max_library_gb,
+                },
+            ));
+        }
+        if run_now_clicked {
+            actions.push(SettingsAction::RunRetentionCleanup);
         }
     }
 

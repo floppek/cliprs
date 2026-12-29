@@ -41,6 +41,45 @@ use crate::ui::theme::{
     STATUS_LIVE, STATUS_WARNING, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
+/// Supported editor preview playback speeds (`0.25×` slow-motion up to `2×` fast preview).
+pub const PLAYBACK_SPEEDS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
+
+/// Return the next playback speed in the quick-cycle order (`1× -> 0.5× -> 0.25× -> 2× -> 1×`).
+pub fn next_playback_speed(current: f64) -> f64 {
+    if (current - 1.0).abs() < 0.01 {
+        0.5
+    } else if (current - 0.5).abs() < 0.01 {
+        0.25
+    } else if (current - 0.25).abs() < 0.01 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// Format a playback speed multiplier cleanly for the transport bar (e.g. `"0.5×"`, `"1×"`, `"2×"`).
+pub fn format_playback_speed(speed: f64) -> &'static str {
+    if (speed - 0.25).abs() < 0.01 {
+        "0.25×"
+    } else if (speed - 0.5).abs() < 0.01 {
+        "0.5×"
+    } else if (speed - 2.0).abs() < 0.01 {
+        "2×"
+    } else {
+        "1×"
+    }
+}
+
+/// Duration of one video frame in seconds for frame-by-frame stepping (`,` / `.`).
+pub fn frame_step_secs(fps: f64) -> f64 {
+    let clamped = if fps.is_finite() && fps > 0.0 {
+        fps.clamp(1.0, 240.0)
+    } else {
+        60.0
+    };
+    1.0 / clamped
+}
+
 /// Minimum allowed selection length on the trim timeline (seconds).
 pub const MIN_TRIM_SPAN_SECS: f64 = 0.2;
 
@@ -943,6 +982,7 @@ pub struct ClipEditor {
     trim_out_secs: f64,
     snap_in_to_keyframe: bool,
     loop_selection: bool,
+    playback_speed: f64,
     master_volume_pct: f32,
     drag_mode: TimelineDragMode,
     tracks: Vec<TrackMixerState>,
@@ -999,6 +1039,7 @@ impl ClipEditor {
             trim_out_secs: 0.0,
             snap_in_to_keyframe: default_prefs.keyframe_snapping,
             loop_selection: default_prefs.loop_selection,
+            playback_speed: 1.0,
             master_volume_pct: default_prefs.preview_volume_pct,
             drag_mode: TimelineDragMode::None,
             tracks: Vec::new(),
@@ -1386,6 +1427,7 @@ impl ClipEditor {
         self.trim_in_secs = 0.0;
         self.trim_out_secs = duration;
         self.playhead_secs = 0.0;
+        self.playback_speed = 1.0;
         self.drag_mode = TimelineDragMode::None;
         self.preview_texture = None;
         self.preview_error = None;
@@ -1494,6 +1536,7 @@ impl ClipEditor {
                 || audio_dur >= (self.trim_out_secs - 0.15).max(0.0));
         self.audio_preview
             .set_trim_loop(self.trim_in_secs, self.trim_out_secs, audio_loop);
+        self.audio_preview.set_playback_rate(self.playback_speed);
         self.playback_worker.update_params(
             self.trim_in_secs,
             self.trim_out_secs,
@@ -1597,7 +1640,12 @@ impl ClipEditor {
         let start = self.trim_in_secs.max(0.0);
         let limit = self.trim_out_secs.max(start);
         let span = limit - start;
-        self.playhead_secs += dt_secs.max(0.0);
+        let speed = if self.playback_speed.is_finite() {
+            self.playback_speed.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        self.playhead_secs += dt_secs.max(0.0) * speed;
 
         if self.playhead_secs >= limit {
             if self.loop_selection {
@@ -2131,6 +2179,14 @@ impl ClipEditor {
                         }
                         Key::ArrowRight => {
                             let step = if modifiers.shift { 1.0 } else { 0.1 };
+                            step_delta_secs = Some(step_delta_secs.unwrap_or(0.0) + step);
+                        }
+                        Key::Comma if !modifiers.shift => {
+                            let step = frame_step_secs(clip.probe.fps);
+                            step_delta_secs = Some(step_delta_secs.unwrap_or(0.0) - step);
+                        }
+                        Key::Period if !modifiers.shift => {
+                            let step = frame_step_secs(clip.probe.fps);
                             step_delta_secs = Some(step_delta_secs.unwrap_or(0.0) + step);
                         }
                         Key::I if !*repeat && !modifiers.shift => key_i = true,
@@ -3301,6 +3357,40 @@ impl ClipEditor {
             let after = self.capture_snapshot();
             self.history.push_change(before, &after);
             self.mark_preferences_dirty();
+            self.sync_audio_params();
+        }
+
+        let speed_active = (self.playback_speed - 1.0).abs() >= 0.01;
+        let speed_label = format_playback_speed(self.playback_speed);
+        let speed_btn = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(speed_label)
+                        .font(font_mono(11.5))
+                        .color(if speed_active { ACCENT } else { TEXT_SECONDARY }),
+                )
+                .fill(if speed_active {
+                    ACCENT_SOFT
+                } else {
+                    BG_CONTROL
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if speed_active {
+                        ACCENT_BORDER
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CORNER_CONTROL)
+                .min_size(Vec2::new(42.0, 28.0)),
+            )
+            .on_hover_text(
+                "Playback speed — click to cycle (0.25×, 0.5×, 1×, 2×)\nTip: press , or . to step frame-by-frame",
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if speed_btn.clicked() {
+            self.playback_speed = next_playback_speed(self.playback_speed);
             self.sync_audio_params();
         }
 
@@ -5157,5 +5247,36 @@ mod tests {
             e,
             EditorEvent::SaveEditorPreferences(p) if (p.preview_volume_pct - 80.0).abs() < 1e-6
         )));
+    }
+
+    #[test]
+    fn playback_speed_cycles_scales_wall_clock_and_computes_frame_step() {
+        assert_eq!(next_playback_speed(1.0), 0.5);
+        assert_eq!(next_playback_speed(0.5), 0.25);
+        assert_eq!(next_playback_speed(0.25), 2.0);
+        assert_eq!(next_playback_speed(2.0), 1.0);
+        assert_eq!(format_playback_speed(0.25), "0.25×");
+        assert_eq!(format_playback_speed(0.5), "0.5×");
+        assert_eq!(format_playback_speed(1.0), "1×");
+        assert_eq!(format_playback_speed(2.0), "2×");
+        assert!((frame_step_secs(60.0) - (1.0 / 60.0)).abs() < 1e-9);
+        assert!((frame_step_secs(0.0) - (1.0 / 60.0)).abs() < 1e-9);
+
+        let ctx = Context::default();
+        let mut editor = ClipEditor::new();
+        editor.open_clip(make_test_clip(PathBuf::from("/tmp/speed.mp4"), 20.0), &ctx);
+        editor.is_playing = true;
+
+        editor.playback_speed = 0.5;
+        assert!(!editor.tick_playback(2.0));
+        assert!((editor.playhead_secs - 1.0).abs() < 1e-6);
+
+        editor.playback_speed = 2.0;
+        assert!(!editor.tick_playback(1.5));
+        assert!((editor.playhead_secs - 4.0).abs() < 1e-6);
+
+        // Opening a new clip resets playback speed back to 1.0x cleanly.
+        editor.open_clip(make_test_clip(PathBuf::from("/tmp/speed2.mp4"), 10.0), &ctx);
+        assert!((editor.playback_speed - 1.0).abs() < 1e-6);
     }
 }

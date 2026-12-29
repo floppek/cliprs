@@ -16,17 +16,18 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use directories::BaseDirs;
 use egui::epaint::RectShape;
 use egui::{
-    Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, Frame, Layout, Margin,
-    Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Ui, UiBuilder, Vec2,
+    Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, Frame, Key, Layout,
+    Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, UiBuilder, Vec2,
 };
 
 use crate::ui::components::{self, Icon};
 use crate::ui::theme::{
     font_medium, font_mono, font_regular, font_semibold, format_bytes, format_duration_short,
-    text_secondary, ACCENT, BG_INPUT, BG_LETTERBOX, CORNER_CARD, CORNER_CONTROL, DESTRUCTIVE,
-    DESTRUCTIVE_BORDER, DESTRUCTIVE_SOFT, OVERLAY_PILL_BG, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    SPACE_5, SPACE_6, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    text_secondary, ACCENT, BG_CANVAS, BG_INPUT, BG_LETTERBOX, BG_SURFACE, BORDER_SUBTLE,
+    CORNER_CARD, CORNER_CONTROL, CORNER_PANEL, DESTRUCTIVE, DESTRUCTIVE_BORDER, DESTRUCTIVE_SOFT,
+    OVERLAY_PILL_BG, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 /// Maximum pixel width for cached library card thumbnails.
@@ -91,6 +92,7 @@ pub struct ActiveClipJobs<'a> {
 #[derive(Debug, Clone)]
 pub enum LibraryAction {
     ToggleFavorite(PathBuf),
+    BulkSetFavorite { paths: Vec<PathBuf>, favorite: bool },
     ShowClipInfo(Box<LibraryClip>),
     OpenInEditor(Box<LibraryClip>),
     CopyToClipboard(PathBuf),
@@ -99,6 +101,7 @@ pub enum LibraryAction {
     QuickCompressDiscord(Box<LibraryClip>),
     RenameClip { old_path: PathBuf, new_stem: String },
     DeleteClip(PathBuf),
+    DeleteClips(Vec<PathBuf>),
     OpenClipsFolder,
     Refresh,
 }
@@ -255,6 +258,7 @@ struct ThumbResult {
 
 enum CardOutcome {
     Action(LibraryAction),
+    ToggleSelect { path: PathBuf, range: bool },
     RequestRename(PathBuf, String),
     RequestDelete(PathBuf, String),
 }
@@ -271,7 +275,10 @@ pub struct ClipLibrary {
     focus_search_next_frame: bool,
     selected_tag: Option<String>,
     sort: LibrarySort,
+    selected_paths: HashSet<PathBuf>,
+    last_selected_path: Option<PathBuf>,
     pending_delete: Option<(PathBuf, String)>,
+    pending_bulk_delete: Option<Vec<PathBuf>>,
     pending_rename: Option<(PathBuf, String)>,
     is_scanning: bool,
     last_scan_error: Option<String>,
@@ -312,7 +319,10 @@ impl ClipLibrary {
             focus_search_next_frame: false,
             selected_tag: None,
             sort: LibrarySort::Newest,
+            selected_paths: HashSet::new(),
+            last_selected_path: None,
             pending_delete: None,
+            pending_bulk_delete: None,
             pending_rename: None,
             is_scanning: false,
             last_scan_error: None,
@@ -351,7 +361,47 @@ impl ClipLibrary {
 
     /// Returns `true` when a library modal dialog (delete or rename) is currently open.
     pub fn has_modal_open(&self) -> bool {
-        self.pending_delete.is_some() || self.pending_rename.is_some()
+        self.pending_delete.is_some()
+            || self.pending_bulk_delete.is_some()
+            || self.pending_rename.is_some()
+    }
+
+    /// Number of currently selected clips in multi-select mode.
+    pub fn selected_count(&self) -> usize {
+        self.selected_paths.len()
+    }
+
+    /// Clear all multi-select state.
+    pub fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.last_selected_path = None;
+    }
+
+    /// Toggle or range-select a clip path within the current visible ordering.
+    fn apply_selection_click(&mut self, path: PathBuf, range: bool, visible_paths: &[PathBuf]) {
+        if range {
+            if let Some(anchor) = self.last_selected_path.as_ref() {
+                if let (Some(a), Some(b)) = (
+                    visible_paths.iter().position(|p| p == anchor),
+                    visible_paths.iter().position(|p| p == &path),
+                ) {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    for p in &visible_paths[lo..=hi] {
+                        self.selected_paths.insert(p.clone());
+                    }
+                    self.last_selected_path = Some(path);
+                    return;
+                }
+            }
+        }
+        if self.selected_paths.remove(&path) {
+            if self.selected_paths.is_empty() {
+                self.last_selected_path = None;
+            }
+        } else {
+            self.selected_paths.insert(path.clone());
+            self.last_selected_path = Some(path);
+        }
     }
 
     /// Clear in-memory thumbnail textures and in-flight flags so missing or cleared thumbnails
@@ -464,6 +514,16 @@ impl ClipLibrary {
         {
             self.pending_delete = None;
         }
+        if self.selected_paths.remove(old_path) {
+            self.selected_paths.insert(new_path.to_path_buf());
+        }
+        if self
+            .last_selected_path
+            .as_deref()
+            .is_some_and(|p| p == old_path)
+        {
+            self.last_selected_path = Some(new_path.to_path_buf());
+        }
 
         self.prune_selected_tag();
         updated
@@ -516,6 +576,20 @@ impl ClipLibrary {
             .is_some_and(|(pending_path, _)| pending_path == path)
         {
             self.pending_delete = None;
+        }
+        self.selected_paths.remove(path);
+        if self
+            .last_selected_path
+            .as_deref()
+            .is_some_and(|p| p == path)
+        {
+            self.last_selected_path = None;
+        }
+        if let Some(ref mut bulk) = self.pending_bulk_delete {
+            bulk.retain(|p| p != path);
+            if bulk.is_empty() {
+                self.pending_bulk_delete = None;
+            }
         }
         if self
             .pending_rename
@@ -818,6 +892,29 @@ impl ClipLibrary {
         let mut action: Option<LibraryAction> = None;
         let modal_open = self.has_modal_open();
 
+        // Escape clears active multi-selection when no modal or text field owns focus.
+        if !modal_open
+            && !self.selected_paths.is_empty()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(Key::Escape))
+        {
+            self.clear_selection();
+        }
+
+        // Prune selected paths that are no longer in the indexed library or are pending trash.
+        if !self.selected_paths.is_empty() {
+            let valid: HashSet<&Path> = self
+                .clips
+                .iter()
+                .map(|c| c.metadata.path.as_path())
+                .filter(|p| self.pending_trash.iter().all(|t| t.path.as_path() != *p))
+                .collect();
+            self.selected_paths.retain(|p| valid.contains(p.as_path()));
+            if self.selected_paths.is_empty() {
+                self.last_selected_path = None;
+            }
+        }
+
         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
         if let Some(bar_action) = self.render_top_bar(ui, favorites) {
@@ -884,9 +981,18 @@ impl ClipLibrary {
                 let grid_top_margin = SPACE_1;
                 let mut delete_request: Option<(PathBuf, String)> = None;
                 let mut rename_request: Option<(PathBuf, String)> = None;
+                let mut select_request: Option<(PathBuf, bool)> = None;
+                let visible_paths: Vec<PathBuf> = visible_indices
+                    .iter()
+                    .map(|&i| self.clips[i].metadata.path.clone())
+                    .collect();
+                let any_selected = !self.selected_paths.is_empty();
+                let bulk_bar_height = if any_selected { 56.0 } else { 0.0 };
+                let scroll_max_h = (ui.available_height() - bulk_bar_height).max(120.0);
 
                 ScrollArea::vertical()
                     .id_salt("clip_library_grid_scroll")
+                    .max_height(scroll_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::NONE
@@ -948,11 +1054,21 @@ impl ClipLibrary {
                                                         card_width,
                                                         (compress_progress, upload_progress),
                                                         favorites.contains(&clip.metadata.path),
+                                                        self.selected_paths
+                                                            .contains(&clip.metadata.path),
+                                                        any_selected,
                                                         modal_open,
                                                     ) {
                                                         match outcome {
                                                             CardOutcome::Action(a) => {
                                                                 action = Some(a);
+                                                            }
+                                                            CardOutcome::ToggleSelect {
+                                                                path,
+                                                                range,
+                                                            } => {
+                                                                select_request =
+                                                                    Some((path, range));
                                                             }
                                                             CardOutcome::RequestRename(
                                                                 path,
@@ -977,16 +1093,28 @@ impl ClipLibrary {
                             });
                     });
 
+                if let Some((path, range)) = select_request {
+                    self.apply_selection_click(path, range, &visible_paths);
+                }
                 if let Some(req) = delete_request {
                     self.pending_delete = Some(req);
                 }
                 if let Some(req) = rename_request {
                     self.pending_rename = Some(req);
                 }
+
+                // Floating/sticky bottom bulk selection bar when one or more clips are selected.
+                if !self.selected_paths.is_empty() {
+                    if let Some(bulk_action) =
+                        self.render_bulk_action_bar(ui, &visible_paths, favorites)
+                    {
+                        action = Some(bulk_action);
+                    }
+                }
             }
         }
 
-        // 4. Delete Confirmation Modal
+        // 4. Delete Confirmation Modal (single)
         if let Some((path, filename)) = self.pending_delete.clone() {
             let is_favorite = favorites.contains(&path);
             match components::confirm_delete_modal_with_favorite(ui.ctx(), &filename, is_favorite) {
@@ -996,6 +1124,39 @@ impl ClipLibrary {
                 }
                 Some(false) => {
                     self.pending_delete = None;
+                }
+                None => {}
+            }
+        }
+
+        // 4b. Bulk Delete Confirmation Modal
+        if let Some(paths) = self.pending_bulk_delete.clone() {
+            let fav_in_sel = paths.iter().filter(|p| favorites.contains(*p)).count();
+            let total_bytes: u64 = self
+                .clips
+                .iter()
+                .filter(|c| paths.contains(&c.metadata.path))
+                .map(|c| c.metadata.size_bytes)
+                .sum();
+            let summary = format!(
+                "{} clips ({}){}",
+                paths.len(),
+                format_bytes(total_bytes),
+                if fav_in_sel > 0 {
+                    format!(" — includes {fav_in_sel} favorite")
+                } else {
+                    String::new()
+                }
+            );
+            match components::confirm_delete_modal_with_favorite(ui.ctx(), &summary, fav_in_sel > 0)
+            {
+                Some(true) => {
+                    self.pending_bulk_delete = None;
+                    self.clear_selection();
+                    action = Some(LibraryAction::DeleteClips(paths));
+                }
+                Some(false) => {
+                    self.pending_bulk_delete = None;
                 }
                 None => {}
             }
@@ -1149,6 +1310,124 @@ impl ClipLibrary {
             });
         action
     }
+
+    fn render_bulk_action_bar(
+        &mut self,
+        ui: &mut Ui,
+        visible_paths: &[PathBuf],
+        favorites: &BTreeSet<PathBuf>,
+    ) -> Option<LibraryAction> {
+        let mut action = None;
+        let selected_count = self.selected_paths.len();
+        let selected_bytes: u64 = self
+            .clips
+            .iter()
+            .filter(|c| self.selected_paths.contains(&c.metadata.path))
+            .map(|c| c.metadata.size_bytes)
+            .sum();
+        let all_favorites = self.selected_paths.iter().all(|p| favorites.contains(p));
+        let all_visible_selected = !visible_paths.is_empty()
+            && visible_paths
+                .iter()
+                .all(|p| self.selected_paths.contains(p));
+
+        Frame::NONE
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CORNER_PANEL)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                    let clip_word = if selected_count == 1 { "clip" } else { "clips" };
+                    ui.label(
+                        RichText::new(format!(
+                            "{selected_count} {clip_word} selected · {}",
+                            format_bytes(selected_bytes)
+                        ))
+                        .font(font_medium(13.0))
+                        .color(TEXT_PRIMARY),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        if components::ghost_button(ui, None, "Clear")
+                            .on_hover_text("Clear selection (Esc)")
+                            .clicked()
+                        {
+                            self.clear_selection();
+                        }
+
+                        let del_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Delete")
+                                        .font(font_medium(12.5))
+                                        .color(DESTRUCTIVE),
+                                )
+                                .fill(DESTRUCTIVE_SOFT)
+                                .stroke(Stroke::new(1.0, DESTRUCTIVE_BORDER))
+                                .corner_radius(CORNER_CONTROL),
+                            )
+                            .on_hover_text("Delete all selected clips")
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if del_resp.clicked() {
+                            let mut paths: Vec<PathBuf> =
+                                self.selected_paths.iter().cloned().collect();
+                            paths.sort();
+                            self.pending_bulk_delete = Some(paths);
+                        }
+
+                        let fav_label = if all_favorites {
+                            "Unfavorite"
+                        } else {
+                            "Favorite"
+                        };
+                        if components::secondary_button(ui, Some(Icon::Star), fav_label)
+                            .on_hover_text(if all_favorites {
+                                "Remove all selected clips from favorites"
+                            } else {
+                                "Add all selected clips to favorites"
+                            })
+                            .clicked()
+                        {
+                            let mut paths: Vec<PathBuf> =
+                                self.selected_paths.iter().cloned().collect();
+                            paths.sort();
+                            action = Some(LibraryAction::BulkSetFavorite {
+                                paths,
+                                favorite: !all_favorites,
+                            });
+                        }
+
+                        let sel_all_label = if all_visible_selected {
+                            "Deselect all"
+                        } else {
+                            "Select all"
+                        };
+                        if components::ghost_button(ui, None, sel_all_label)
+                            .on_hover_text(if all_visible_selected {
+                                "Clear current selection"
+                            } else {
+                                "Select all visible clips"
+                            })
+                            .clicked()
+                        {
+                            if all_visible_selected {
+                                self.clear_selection();
+                            } else {
+                                for p in visible_paths {
+                                    self.selected_paths.insert(p.clone());
+                                }
+                                self.last_selected_path = visible_paths.last().cloned();
+                            }
+                        }
+                    });
+                });
+            });
+        action
+    }
 }
 
 impl Default for ClipLibrary {
@@ -1231,6 +1510,15 @@ fn favorite_star_rect(thumb_rect: Rect) -> Rect {
     )
 }
 
+/// Fixed hit-target rectangle for the multi-select checkbox immediately left of the favorite star.
+fn select_checkbox_rect(thumb_rect: Rect) -> Rect {
+    let star = favorite_star_rect(thumb_rect);
+    Align2::RIGHT_TOP.anchor_size(
+        Pos2::new(star.left() - SPACE_1, star.top()),
+        Vec2::splat(26.0),
+    )
+}
+
 fn render_scanning_library_state(ui: &mut Ui) {
     ui.add_space((ui.available_height() - 60.0).max(0.0) * 0.42);
     ui.vertical_centered(|ui| {
@@ -1252,6 +1540,7 @@ fn render_filtered_empty_state(ui: &mut Ui) -> bool {
     .inner
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_clip_card(
     ui: &mut Ui,
     clip: &LibraryClip,
@@ -1259,6 +1548,8 @@ fn render_clip_card(
     card_width: f32,
     (compress_progress, upload_progress): (Option<f32>, Option<f32>),
     favorite: bool,
+    selected: bool,
+    any_selected: bool,
     modal_open: bool,
 ) -> Option<CardOutcome> {
     let thumb_height = (card_width / TARGET_THUMB_ASPECT).round();
@@ -1390,13 +1681,70 @@ fn render_clip_card(
         }
     }
 
-    if hover_t > 0.01 {
+    if selected {
+        ui.painter().rect_stroke(
+            thumb_rect,
+            CORNER_CARD,
+            Stroke::new(2.0, ACCENT),
+            StrokeKind::Inside,
+        );
+    } else if hover_t > 0.01 {
         ui.painter().rect_stroke(
             thumb_rect,
             CORNER_CARD,
             Stroke::new(1.5, ACCENT.gamma_multiply(hover_t)),
             StrokeKind::Inside,
         );
+    }
+
+    // Multi-select checkbox (to the left of the favorite star): visible when selected, when
+    // selection mode is active, or smoothly on card hover. Clicking never opens the clip.
+    let check_rect = select_checkbox_rect(thumb_rect);
+    let check_resp = ui
+        .interact(check_rect, card_id.with("select_check"), Sense::click())
+        .on_hover_text(if selected {
+            "Deselect clip (Ctrl+Click)"
+        } else {
+            "Select clip (Ctrl+Click, Shift+Click for range)"
+        })
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let check_hovered = !modal_open && check_resp.hovered();
+    let check_alpha = if selected || any_selected || check_hovered {
+        1.0
+    } else {
+        hover_t
+    };
+    let mut check_clicked = false;
+    if check_alpha > 0.01 {
+        let (bg, border_col) = if selected {
+            (ACCENT, ACCENT)
+        } else if check_hovered {
+            (
+                OVERLAY_PILL_BG.lerp_to_gamma(Color32::from_rgb(38, 42, 46), 0.55),
+                ACCENT.gamma_multiply(0.65),
+            )
+        } else {
+            (OVERLAY_PILL_BG, super::theme::IMAGE_OUTLINE)
+        };
+        ui.painter().rect(
+            check_rect,
+            CornerRadius::same(13),
+            bg.gamma_multiply(check_alpha),
+            Stroke::new(1.0, border_col.gamma_multiply(check_alpha)),
+            StrokeKind::Inside,
+        );
+        if selected {
+            components::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(check_rect.center(), Vec2::splat(13.0)),
+                Icon::Check,
+                BG_CANVAS.gamma_multiply(check_alpha),
+                2.0,
+            );
+        }
+    }
+    if !modal_open && check_resp.clicked() {
+        check_clicked = true;
     }
 
     // Top-right favorite star toggle button: always visible (filled accent) for favorites,
@@ -1530,7 +1878,13 @@ fn render_clip_card(
         ui.painter()
             .circle_filled(menu_rect.center() + Vec2::new(offset, 0.0), 1.5, color);
     }
-    let mut outcome = if star_clicked {
+    let mut outcome = if check_clicked {
+        let shift = ui.input(|i| i.modifiers.shift);
+        Some(CardOutcome::ToggleSelect {
+            path: clip.metadata.path.clone(),
+            range: shift,
+        })
+    } else if star_clicked {
         Some(CardOutcome::Action(LibraryAction::ToggleFavorite(
             clip.metadata.path.clone(),
         )))
@@ -1616,7 +1970,19 @@ fn render_clip_card(
         }
     });
 
-    if !modal_open && !more.clicked() && !star_clicked && (card_resp.clicked() || title_clicked) {
+    if !modal_open
+        && !more.clicked()
+        && !star_clicked
+        && !check_clicked
+        && (card_resp.clicked() || title_clicked)
+    {
+        let (ctrl_or_cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        if ctrl_or_cmd || shift || any_selected {
+            return Some(CardOutcome::ToggleSelect {
+                path: clip.metadata.path.clone(),
+                range: shift,
+            });
+        }
         return Some(CardOutcome::Action(LibraryAction::OpenInEditor(Box::new(
             clip.clone(),
         ))));
@@ -2199,7 +2565,17 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    outcome = render_clip_card(ui, &clip, None, 320.0, (None, None), false, false);
+                    outcome = render_clip_card(
+                        ui,
+                        &clip,
+                        None,
+                        320.0,
+                        (None, None),
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
                 },
             );
             output.textures_delta.clear();
@@ -2694,8 +3070,17 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        outcome =
-                            render_clip_card(ui, &clip, None, card_w, (None, None), is_fav, false);
+                        outcome = render_clip_card(
+                            ui,
+                            &clip,
+                            None,
+                            card_w,
+                            (None, None),
+                            is_fav,
+                            false,
+                            false,
+                            false,
+                        );
                     },
                 );
                 output.textures_delta.clear();
@@ -2721,6 +3106,7 @@ mod tests {
                     CardOutcome::Action(a) => format!("{a:?}"),
                     CardOutcome::RequestRename(_, _) => "RequestRename".to_string(),
                     CardOutcome::RequestDelete(_, _) => "RequestDelete".to_string(),
+                    CardOutcome::ToggleSelect { .. } => "ToggleSelect".to_string(),
                 })
             );
         }
@@ -2741,7 +3127,17 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    outcome = render_clip_card(ui, &clip, None, 320.0, (None, None), false, false);
+                    outcome = render_clip_card(
+                        ui,
+                        &clip,
+                        None,
+                        320.0,
+                        (None, None),
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
                 },
             );
             output.textures_delta.clear();
@@ -2900,5 +3296,52 @@ mod tests {
             assert!(!out.shapes.is_empty());
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn multi_select_toggle_range_rename_and_remove_stay_consistent() {
+        let mut library = ClipLibrary::new();
+        let c1 = mock_clip(
+            "2026-12-15_20-00-00_A.mp4",
+            Some("A"),
+            1_700_000_100,
+            1000,
+            10.0,
+        );
+        let c2 = mock_clip(
+            "2026-12-15_21-00-00_B.mp4",
+            Some("B"),
+            1_700_000_200,
+            2000,
+            10.0,
+        );
+        let c3 = mock_clip(
+            "2026-12-15_22-00-00_C.mp4",
+            Some("C"),
+            1_700_000_300,
+            3000,
+            10.0,
+        );
+        let p1 = c1.metadata.path.clone();
+        let p2 = c2.metadata.path.clone();
+        let p3 = c3.metadata.path.clone();
+        library.clips = vec![c1, c2, c3];
+        let visible = vec![p1.clone(), p2.clone(), p3.clone()];
+
+        // Toggle p1 on, then Shift+Click p3 -> selects p1, p2, p3.
+        library.apply_selection_click(p1.clone(), false, &visible);
+        assert_eq!(library.selected_count(), 1);
+        library.apply_selection_click(p3.clone(), true, &visible);
+        assert_eq!(library.selected_count(), 3);
+
+        // Removing p2 prunes it cleanly from selection.
+        library.remove_clip_by_path(&p2);
+        assert_eq!(library.selected_count(), 2);
+        assert!(!library.selected_paths.contains(&p2));
+
+        // Clearing resets everything.
+        library.clear_selection();
+        assert_eq!(library.selected_count(), 0);
+        assert!(library.last_selected_path.is_none());
     }
 }
